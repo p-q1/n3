@@ -1,1 +1,12 @@
-Install: sudo apt-get install openssl fail2ban atop cups cups-pdf
+apt-get update && apt-get install -y task-samba-dc task-auth-ad-sssd samba-winbind samba-winbind-clients mdadm e2fsprogs nfs-server nfs-utils nfs-clients rpcbind chrony ansible openssh-clients sshpass docker-engine docker-compose-v2 apache2 mariadb-server apache2-mod_php8.3 php8.3-mysqlnd-mysqli yandex-browser
+=========
+№	Мост (Proxmox)	Подсеть	Кого подключаем (net0, net1 и т.д.)
+1	vmbr0 (NAT/Bridge)	Ваша сеть	ISP (net0)
+2	vmbr1	172.16.30.0/28	ISP (net1), HQ-RTR (net0)
+3	vmbr2	172.16.40.0/28	ISP (net2), BR-RTR (net0)
+4	vmbr3	192.168.100.0/27	HQ-RTR (net1 - ens20), HQ-SRV (net0)
+5	vmbr4	192.168.200.0/28	HQ-RTR (net2 - ens21), HQ-CLI (net0)
+6	vmbr5	192.168.30.0/30	BR-RTR (net1 - ens20), BR-FW (net0)
+7	vmbr6	192.168.0.0/28	BR-FW (net1 - ens20), BR-SRV (net0)
+=========
+source <(curl -sL clck.ru/
