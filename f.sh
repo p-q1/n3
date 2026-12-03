@@ -771,17 +771,48 @@ EOF
     # =========================================================================
     # Кибер Бэкап: автопоиск + полностью автоматическая установка (-a) без TUI
     # =========================================================================
+    list_cb_running_units() {
+        systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null \
+            | awk '{print $1}' \
+            | grep -iE '(acronis|cyberprotect|cyberbackup|storageserver|storage_?node)' \
+            || true
+    }
+
+    start_cb_installed_units() {
+        local u
+        while read -r u; do
+            [ -n "$u" ] || continue
+            systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
+        done < <(
+            systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null \
+                | awk '{print $1}' \
+                | grep -iE '^(acronis|cyberprotect|cyberbackup|storageserver|storage_?node)' \
+                || true
+        )
+    }
+
+    is_cb_agent_active() {
+        list_cb_running_units | grep -qiE '(mms|agent)' && return 0
+        pgrep -fi '/(Acronis|CyberProtect|CyberBackup)/.*(mms|agent|service_process)' >/dev/null 2>&1 && return 0
+        pgrep -x mms >/dev/null 2>&1 && return 0
+        return 1
+    }
+
+    is_cb_storage_active() {
+        list_cb_running_units | grep -qiE '(asn|storage)' && return 0
+        ss -tln 2>/dev/null | grep -Eq '[:.](9850|9851)[[:space:]]' && return 0
+        pgrep -fi '[S]torageServer|[S]torageNode|storage[_-]server|acronis_asn|cyber.*asn|/StorageNode/' >/dev/null 2>&1 && return 0
+        return 1
+    }
+
     is_cb_srv_active() {
         ss -tln 2>/dev/null | grep -Eq '[:.]9877[[:space:]]' && return 0
-        systemctl is-active --quiet acronis_asm 2>/dev/null && return 0
-        systemctl is-active --quiet acronis_ams 2>/dev/null && return 0
+        list_cb_running_units | grep -qiE '(asm|ams|management)' && return 0
         return 1
     }
 
     is_cb_cli_active() {
-        systemctl is-active --quiet acronis_asn 2>/dev/null || return 1
-        systemctl is-active --quiet acronis_mms 2>/dev/null && return 0
-        systemctl is-active --quiet acronis_agent 2>/dev/null && return 0
+        is_cb_agent_active && is_cb_storage_active && return 0
         return 1
     }
 
@@ -908,7 +939,6 @@ EOF
         local role="$1" inst="$2"
         local work_dir; work_dir="$(pick_cb_work_dir)"
 
-        # Если установщик лежит на /, а места мало (<3500 MB) и есть /raid - переносим на /raid для освобождения 2 GB на /
         local root_mb raid_mb
         root_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
         if [[ "$inst" == "${CB_WORK_DIR}"/* ]] && [ "${root_mb:-0}" -lt 3500 ] && mountpoint -q /raid 2>/dev/null; then
@@ -949,7 +979,7 @@ EOF
         local comp_ids
         comp_ids="$(resolve_cb_component_ids "$inst" "$role" "$cb_tmp")"
 
-        local w=0
+        local w=0 running_u=""
         if [ "$role" = "HQ-SRV" ]; then
             grep -q -- '--web-server-port' <<< "$help_txt" && cb_args+=(-W 9877)
             grep -q -- '--ams-tcp-port' <<< "$help_txt" && cb_args+=(--ams-tcp-port=7780)
@@ -958,11 +988,13 @@ EOF
             "$inst" "${cb_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -W 9877 --ams-tcp-port=7780"
             command rm -rf "$cb_tmp" 2>/dev/null || true
+            start_cb_installed_units
 
             info "Ожидаю запуск веб-консоли на порту 9877..."
             while [ "$w" -lt 20 ]; do
                 if is_cb_srv_active; then
-                    log "Сервер управления Кибер Бэкап успешно установлен и слушает порт 9877!"
+                    running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
+                    log "Сервер управления Кибер Бэкап активен (порт 9877 | службы: ${running_u:-OK})!"
                     return 0
                 fi
                 sleep 1; w=$((w + 1))
@@ -991,15 +1023,21 @@ EOF
             "$inst" "${cb_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
             command rm -rf "$cb_tmp" 2>/dev/null || true
+            start_cb_installed_units
 
-            while [ "$w" -lt 15 ]; do
+            while [ "$w" -lt 20 ]; do
                 if is_cb_cli_active; then
-                    log "Агент (acronis_mms) и узел хранения (acronis_asn) успешно установлены и запущены!"
+                    running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
+                    log "Агент и узел хранения Кибер Бэкап успешно установлены и активны (${running_u:-порты/процессы OK})!"
                     return 0
                 fi
                 sleep 1; w=$((w + 1))
             done
-            err "Службы acronis_mms / acronis_asn не запустились после автоустановки."
+
+            err "Службы агента или узла хранения Кибер Бэкап не обнаружены после автоустановки."
+            info "Диагностика юнитов и портов:"
+            systemctl list-units --all --no-pager 2>/dev/null | grep -iE 'acronis|cyber|storage' || true
+            ss -tlpn 2>/dev/null | grep -E '9850|9851|7780|9877' || true
             return 1
         fi
     }
@@ -1175,8 +1213,8 @@ EOF
         echo "${CB_ADMIN}:${CB_PASS}" | chpasswd >/dev/null 2>&1
         hist "passwd $CB_ADMIN"
 
-        iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850 -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850 -j ACCEPT 2>/dev/null || true
+        iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || true
 
         if is_cb_srv_active; then
             log "Сервер управления Кибер Бэкап уже запущен (порт 9877)."
@@ -1443,8 +1481,8 @@ EOF
             BACKUP_DIR=$(ask "Каталог хранилища бэкапов" "$BACKUP_DIR")
             mkdir -p "$BACKUP_DIR" && chmod 755 "$BACKUP_DIR"
             hist "mkdir -p $BACKUP_DIR && chmod 755 $BACKUP_DIR"
-            iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850 -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850 -j ACCEPT 2>/dev/null || true
+            iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || \
+                iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || true
 
             if is_cb_cli_active; then
                 st_cb="yes"
@@ -1527,7 +1565,12 @@ EOF
                 check_ad_user_on_cli "${TEST_IMPORTED_USER:-malexander}" && _ok "Задание 1: Вход импортированного пользователя работает" || _fail "Задание 1: Ошибка входа доменного пользователя"
                 curl -Is -m 3 "https://web.${DOMAIN}" >/dev/null 2>&1 && curl -Is -m 3 "https://docker.${DOMAIN}" >/dev/null 2>&1 && _ok "Задание 4: HTTPS доверие работает без предупреждений" || _fail "Задание 4: Ошибка проверки сертификата HTTPS"
                 lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && _ok "Задание 6: Принтер по умолчанию $CUPS_PRINTER" || _fail "Задание 6: Принтер по умолчанию не задан"
-                is_cb_cli_active && [ -d "$BACKUP_DIR" ] && _ok "Задание 9: Узел хранения Кибер Бэкап и $BACKUP_DIR готовы" || _fail "Задание 9: Узел хранения Кибер Бэкап не активен"
+                if is_cb_cli_active && [ -d "$BACKUP_DIR" ]; then
+                    local ru; ru="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
+                    _ok "Задание 9: Узел хранения Кибер Бэкап и $BACKUP_DIR готовы (${ru:-порты/процессы OK})"
+                else
+                    _fail "Задание 9: Узел хранения Кибер Бэкап не активен"
+                fi
                 ;;
         esac
         [ "$issues" -eq 0 ] && log "Все проверки Модуля 3 на этом узле пройдены (0 ошибок)." || err "Обнаружено проблем: $issues"
@@ -1538,7 +1581,7 @@ EOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v6 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v7 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
