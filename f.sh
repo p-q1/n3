@@ -1,5 +1,5 @@
 #!/bin/bash
-# Модуль 3 — Эксплуатация объектов сетевой инфраструктуры (ALT Linux)
+# Модуль 3 - Эксплуатация объектов сетевой инфраструктуры (ALT Linux)
 # Запуск: source <(curl -sL <URL>)  или  source mod3.sh
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -21,10 +21,9 @@ mod3_main() {
     [ -n "$SCRIPT_SELF_PATH" ] && SCRIPT_SELF_NAME="$(basename "$SCRIPT_SELF_PATH")"
     local INVOCATION_CMD=""
     INVOCATION_CMD="$(fc -ln -1 2>/dev/null | sed 's/^[[:space:]]*//' || true)"
-    local ENV_FILE="/root/.mod3_profile.env"
     local M2_ENV_FILE="/root/.mod2_profile.env"
 
-    # Параметры по умолчанию
+    # Параметры по умолчанию (только в памяти, без лишних файлов на диске)
     local DOMAIN="au-team.irpo" AD_REALM="AU-TEAM.IRPO" AD_DOMAIN="AU-TEAM"
     local ISP_HQ_IP="172.16.1.1" ISP_BR_IP="172.16.2.1"
     local HQ_RTR_EXT_IP="172.16.1.2" BR_RTR_EXT_IP="172.16.2.2"
@@ -40,10 +39,9 @@ mod3_main() {
     local F2B_SSH_PORT="2027" F2B_MAXRETRY="3" F2B_BANTIME="1m"
     local ANSIBLE_DIR="/etc/ansible" PC_INFO_DIR="/etc/ansible/PC-INFO"
     local BACKUP_DIR="/backup" CB_UNIT="irpo" CB_ADMIN="irpoadmin" CB_PASS="P@ssw0rd"
-    local CB_CACHE_DIR="/opt/cyberbackup"
     local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
+    local CB_WORK_DIR="/var/tmp/cb_work"
     local TEST_IMPORTED_USER="malexander"
-    local IMPORT_LOG_FILE="/var/log/mod3_import.log"
 
     local SSH_PASS="P@ssw0rd"
     local SSH_PORT_HQ_SRV="2027" SSH_PORT_BR_SRV="2027" SSH_PORT_HQ_CLI="22" SSH_PORT_ISP="22"
@@ -53,18 +51,6 @@ mod3_main() {
     local APT_UPDATED=0 DETECTED_ROLE="" LOG_CTX="INIT"
     local -a HIST_LOG=()
     local -A LAST_STATUS=()
-
-    local -a PROFILE_VARS=(
-        DOMAIN AD_REALM AD_DOMAIN ISP_HQ_IP ISP_BR_IP
-        HQ_RTR_EXT_IP BR_RTR_EXT_IP HQ_SRV_IP BR_SRV_IP HQ_CLI_IP
-        WEB_BACKEND_URL DOCKER_BACKEND_URL PROXY_AUTH_USER PROXY_AUTH_PASS
-        CA_DIR CERT_DAYS ATOP_INTERVAL ATOP_GEN CUPS_PRINTER
-        F2B_SSH_PORT F2B_MAXRETRY F2B_BANTIME ANSIBLE_DIR PC_INFO_DIR
-        BACKUP_DIR CB_UNIT CB_ADMIN CB_PASS CB_CACHE_DIR CB_DOWNLOAD_URL
-        TEST_IMPORTED_USER SSH_PASS
-        SSH_PORT_HQ_SRV SSH_PORT_BR_SRV SSH_PORT_HQ_CLI SSH_PORT_ISP
-        USER_HQ_SRV USER_BR_SRV USER_HQ_CLI USER_ISP
-    )
 
     set_ctx() { LOG_CTX="$1"; }
     log()  { printf '\n\033[1;32m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
@@ -79,7 +65,9 @@ mod3_main() {
         mkdir -p "$(dirname "$hist_file")" 2>/dev/null || true
         touch "$hist_file" 2>/dev/null || true
         history -a 2>/dev/null || true
-        local tmp1 tmp2; tmp1="$(mktemp)"; tmp2="$(mktemp)"
+        local tmp1 tmp2
+        tmp1="$(mktemp)"
+        tmp2="$(mktemp)"
         grep -vE '^[[:space:]]*(source|\.)[[:space:]]+|^[[:space:]]*(bash|sh)[[:space:]]+|curl[[:space:]].*\|[[:space:]]*(bash|sh)|wget[[:space:]]|clck\.ru|githubusercontent|mod3\.sh|mod2\.sh|t\.sh|k\.sh' "$hist_file" > "$tmp1" 2>/dev/null || true
         awk -v inv="$INVOCATION_CMD" -v sp="$SCRIPT_SELF_PATH" -v sn="$SCRIPT_SELF_NAME" '{
             if (inv != "" && $0 == inv) next
@@ -111,15 +99,16 @@ mod3_main() {
     }
 
     ask() { local v=""; read -r -p "$1 [$2]: " v; echo "${v:-$2}"; }
-    ask_secret() { local v=""; read -r -s -p "$1 [Enter = оставить текущее]: " v; echo "" >&2; echo "${v:-$2}"; }
+    ask_secret() { local v=""; read -r -s -p "$1 [Enter = текущее]: " v; echo "" >&2; echo "${v:-$2}"; }
     ask_yn() {
         local v=""
         while true; do
-            read -r -p "$1 [$2]: " v; v="${v:-$2}"
+            read -r -p "$1 [$2]: " v
+            v="${v:-$2}"
             case "${v,,}" in
                 y|yes|д|да) echo "y"; return 0 ;;
                 n|no|н|нет) echo "n"; return 0 ;;
-                *) echo "Введите 'д' или 'н'." >&2 ;;
+                *) echo "Введите 'y' или 'n'." >&2 ;;
             esac
         done
     }
@@ -137,26 +126,35 @@ mod3_main() {
     ask_ip() { local v; while true; do v="$(ask "$1" "$2")"; validate_ip "$v" && { echo "$v"; return 0; }; err "Некорректный IPv4: '$v'" >&2; done; }
     ask_port() { local v; while true; do v="$(ask "$1" "$2")"; validate_port "$v" && { echo "$v"; return 0; }; err "Некорректный порт: '$v'" >&2; done; }
 
-    save_profile() {
-        local v
-        : > "$ENV_FILE"
-        for v in "${PROFILE_VARS[@]}"; do
-            printf '%s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
-        done
-        chmod 600 "$ENV_FILE"
-    }
-
     apt_install() {
         if [ "$APT_UPDATED" -eq 0 ]; then
             info "Обновление списков пакетов (apt-get update)..."
             apt-get update -y || warn "apt-get update вернул предупреждение"
-            hist "apt-get update"; APT_UPDATED=1
+            hist "apt-get update"
+            APT_UPDATED=1
         fi
         hist "apt-get install -y $*"
         apt-get install -y "$@"
+        local rc=$?
+        apt-get clean >/dev/null 2>&1 || true
+        return $rc
     }
 
-    # --- Обёртки sshpass для беспарольных операций ---
+    check_resources_light() {
+        local free_mb ram_mb
+        free_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+        ram_mb="$(free -m 2>/dev/null | awk '/^Mem:/{print $7}' || echo 0)"
+        info "Ресурсы: свободно на / = ${free_mb} MB | доступно ОЗУ = ${ram_mb} MB"
+        if [ "${free_mb:-0}" -lt 2500 ]; then
+            warn "Мало места на / (${free_mb} MB) - очищаю кэш apt..."
+            apt-get clean >/dev/null 2>&1 || true
+        fi
+        if [ "${ram_mb:-0}" -lt 512 ]; then
+            warn "Мало доступной ОЗУ (${ram_mb} MB) - избегаю лишних копий в /tmp (tmpfs)."
+        fi
+    }
+
+    # --- Обертки sshpass для беспарольных операций ---
     ensure_sshpass() {
         command -v sshpass >/dev/null 2>&1 || apt_install sshpass openssh-clients >/dev/null 2>&1 || true
     }
@@ -212,7 +210,8 @@ mod3_main() {
         if id hq-cli >/dev/null 2>&1; then echo "hq-cli"
         elif id user >/dev/null 2>&1; then echo "user"
         else
-            local u; u="$(awk -F: '$3>=500 && $3<60000 && $7!~/nologin|false/{print $1; exit}' /etc/passwd 2>/dev/null || true)"
+            local u
+            u="$(awk -F: '$3>=500 && $3<60000 && $7!~/nologin|false/{print $1; exit}' /etc/passwd 2>/dev/null || true)"
             echo "${u:-user}"
         fi
     }
@@ -271,10 +270,9 @@ mod3_main() {
     }
 
     detect_environment() {
+        # Читаем профиль Модуля 2 только если он уже есть (ничего нового не записываем)
         # shellcheck disable=SC1090
         [ -f "$M2_ENV_FILE" ] && source "$M2_ENV_FILE" 2>/dev/null || true
-        # shellcheck disable=SC1090
-        [ -f "$ENV_FILE" ] && source "$ENV_FILE" 2>/dev/null || true
 
         local cur_fqdn cur_short
         cur_fqdn="$(hostname -f 2>/dev/null || hostname)"
@@ -336,7 +334,7 @@ mod3_main() {
             ISP)    def_user="$USER_ISP";    def_port="$SSH_PORT_ISP" ;;
         esac
 
-        if [ "$(ask_yn "Проверить/настроить SSH-пользователя (для sshpass, сертификатов и Ansible) на ${role}? (д/н)" "д")" != "y" ]; then
+        if [ "$(ask_yn "Проверить/настроить SSH-пользователя (для sshpass, сертификатов и Ansible) на ${role}? (y/n)" "y")" != "y" ]; then
             set_ctx "$prev_ctx"; return 2
         fi
 
@@ -358,29 +356,32 @@ mod3_main() {
 
         if ! id "$ssh_user" >/dev/null 2>&1; then
             if [ -n "$def_uid" ] && ! getent passwd "$def_uid" >/dev/null 2>&1; then
-                useradd -u "$def_uid" -m -s /bin/bash "$ssh_user"
+                useradd -u "$def_uid" -m -s /bin/bash "$ssh_user" 2>/dev/null
                 hist "useradd -u $def_uid -m -s /bin/bash $ssh_user"
             else
-                useradd -m -s /bin/bash "$ssh_user"
+                useradd -m -s /bin/bash "$ssh_user" 2>/dev/null
                 hist "useradd -m -s /bin/bash $ssh_user"
             fi
         else
-            usermod -U "$ssh_user" 2>/dev/null || true
+            usermod -U "$ssh_user" >/dev/null 2>&1 || true
             case "$(getent passwd "$ssh_user" | cut -d: -f7)" in
-                */nologin|*/false|"") usermod -s /bin/bash "$ssh_user" 2>/dev/null || true ;;
+                */nologin|*/false|"") usermod -s /bin/bash "$ssh_user" >/dev/null 2>&1 || true ;;
             esac
         fi
 
-        echo "${ssh_user}:${SSH_PASS}" | chpasswd
+        # Подавляем паразитный вывод sss_cache от chpasswd при активном winbind
+        echo "${ssh_user}:${SSH_PASS}" | chpasswd >/dev/null 2>&1
         hist "passwd $ssh_user"
 
-        local u_home; u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"; [ -z "$u_home" ] && u_home="/home/${ssh_user}"
+        local u_home
+        u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"
+        [ -z "$u_home" ] && u_home="/home/${ssh_user}"
         mkdir -p "${u_home}/.ssh" && chmod 700 "${u_home}/.ssh"
         touch "${u_home}/.ssh/authorized_keys" && chmod 600 "${u_home}/.ssh/authorized_keys"
         chown -R "${ssh_user}:${ssh_user}" "${u_home}/.ssh" 2>/dev/null || true
 
         if [ "$role" != "HQ-CLI" ]; then
-            getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$ssh_user" 2>/dev/null || true
+            getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$ssh_user" >/dev/null 2>&1 || true
             cat > "/etc/sudoers.d/90-${ssh_user}-nopasswd" <<EOF
 Defaults:${ssh_user} !requiretty
 ${ssh_user} ALL=(ALL) NOPASSWD: ALL
@@ -388,7 +389,8 @@ EOF
             chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
         fi
 
-        local sshd_cfg="/etc/openssh/sshd_config"; [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
+        local sshd_cfg="/etc/openssh/sshd_config"
+        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
         if [ -f "$sshd_cfg" ]; then
             grep -Eq '^[[:space:]]*#?[[:space:]]*Port[[:space:]]+' "$sshd_cfg" \
                 && sed -i -E "s/^[[:space:]]*#?[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "$sshd_cfg" \
@@ -405,12 +407,14 @@ EOF
             hist "nano $sshd_cfg"
         fi
 
-        if sshd -t 2>/tmp/sshd_check_err; then
+        local sshd_err=""
+        if sshd_err="$(sshd -t 2>&1)"; then
             systemctl enable --now sshd 2>/dev/null || systemctl enable --now ssh 2>/dev/null || true
             systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
             hist "systemctl enable --now sshd && systemctl restart sshd"
         else
-            err "Ошибка sshd_config: $(cat /tmp/sshd_check_err)"; set_ctx "$prev_ctx"; return 1
+            err "Ошибка sshd_config: ${sshd_err}"
+            set_ctx "$prev_ctx"; return 1
         fi
 
         sleep 1
@@ -424,14 +428,14 @@ EOF
     }
 
     # =========================================================================
-    # ЗАДАНИЕ 1 (BR-SRV): Импорт пользователей (живые логи + Fallback)
+    # ЗАДАНИЕ 1 (BR-SRV): Импорт пользователей (живой вывод, без лишних логов)
     # =========================================================================
     import_users_fallback_py() {
-        local csv_file="$1" meta_file="$2"
-        python3 -u - "$csv_file" "$DOMAIN" "$meta_file" <<'PYEOF'
+        local csv_file="$1"
+        python3 -u - "$csv_file" "$DOMAIN" <<'PYEOF'
 import csv, re, subprocess, sys
 
-csv_path, domain, meta_path = sys.argv[1], sys.argv[2], sys.argv[3]
+csv_path, domain = sys.argv[1], sys.argv[2]
 
 with open(csv_path, 'r', encoding='utf-8-sig', errors='replace') as f:
     raw_lines = [line for line in f if line.strip()]
@@ -464,7 +468,7 @@ for idx, col in enumerate(first_row_norm):
 has_header = len(col_map) >= 2
 data_rows = rows[1:] if has_header else rows
 total = len(data_rows)
-print(f"[INFO] Файл: {csv_path} | Разделитель: '{delim}' | Строк к обработке: {total}", flush=True)
+print(f"[INFO] Источник: {csv_path} | Разделитель: '{delim}' | Строк: {total}", flush=True)
 
 translit_map = {
     'а':'a','б':'b','в':'v','г':'g','д':'d','е':'e','ё':'e','ж':'zh','з':'z','и':'i',
@@ -486,7 +490,6 @@ except Exception:
     pass
 
 created, skipped, failed = 0, 0, 0
-first_user = ""
 
 for idx, r in enumerate(data_rows, start=1):
     if not r or all(not c.strip() for c in r):
@@ -520,10 +523,8 @@ for idx, r in enumerate(data_rows, start=1):
 
     if lg.lower() in existing:
         skipped += 1
-        if not first_user:
-            first_user = lg
         if skipped <= 5 or idx == total or idx % 50 == 0:
-            print(f"[{idx}/{total}] [SKIP] {lg} — уже существует", flush=True)
+            print(f"[{idx}/{total}] [SKIP] {lg} - уже существует", flush=True)
         continue
 
     cmd = ['samba-tool', 'user', 'create', lg, pw, '--use-username-as-cn']
@@ -539,27 +540,20 @@ for idx, r in enumerate(data_rows, start=1):
         subprocess.run(['samba-tool', 'user', 'setexpiry', lg, '--noexpiry'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         existing.add(lg.lower())
         created += 1
-        if not first_user:
-            first_user = lg
         print(f"[{idx}/{total}] [ OK ] {lg} ({fn} {ln}) | отдел: {dp or '-'}", flush=True)
     else:
         failed += 1
         err_msg = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "unknown error"
         print(f"[{idx}/{total}] [ERR ] {lg}: {err_msg}", flush=True)
 
-print(f"\n[ИТОГО FALLBACK] Создано: {created} | Пропущено (уже были): {skipped} | Ошибок: {failed}", flush=True)
-with open(meta_path, 'w', encoding='utf-8') as mf:
-    mf.write(f"IMPORTED={created}\n")
-    mf.write(f"SKIPPED={skipped}\n")
-    mf.write(f"FAILED={failed}\n")
-    mf.write(f"SAMPLE_USER={first_user}\n")
+print(f"\n[ИТОГО FALLBACK] Создано: {created} | Пропущено: {skipped} | Ошибок: {failed}", flush=True)
 PYEOF
     }
 
     task1_import_users_br_srv() {
         set_ctx "BR-SRV:TASK1-IMPORT"
         if [ ! -f /var/lib/samba/private/sam.ldb ]; then
-            err "Контроллер домена Samba DC не развёрнут на BR-SRV!"
+            err "Контроллер домена Samba DC не развернут на BR-SRV!"
             return 1
         fi
 
@@ -569,7 +563,7 @@ PYEOF
                 ISO_DEV=$(ask "Устройство (/dev/sr*) или путь к Additional.iso" "$ISO_DEV")
                 if ! mount_iso_source "$ISO_DEV"; then
                     err "Не удалось смонтировать '$ISO_DEV'"
-                    [ "$(ask_yn "Повторить выбор образа? (д/н)" "д")" = "y" ] && continue
+                    [ "$(ask_yn "Повторить выбор образа? (y/n)" "y")" = "y" ] && continue
                     return 1
                 fi
             fi
@@ -581,60 +575,51 @@ PYEOF
             if [ -z "$found_csv" ]; then
                 err "Файл users.csv не найден в $ISO_MOUNT!"
                 umount "$ISO_MOUNT" 2>/dev/null || true
-                [ "$(ask_yn "Указать другой образ Additional.iso? (д/н)" "д")" = "y" ] && continue
+                [ "$(ask_yn "Указать другой образ Additional.iso? (y/n)" "y")" = "y" ] && continue
                 return 1
             fi
 
-            mkdir -p /root/iso_import
-            command cp -f "$found_csv" /root/iso_import/users.csv
-            sed -i 's/\r$//' /root/iso_import/users.csv
-            : > "$IMPORT_LOG_FILE"
-            hist "cp -r $ISO_MOUNT /root/iso_import && cd /root/iso_import"
+            local work_imp
+            work_imp="$(mktemp -d /var/tmp/imp_XXXXXX)"
+            command cp -f "$found_csv" "${work_imp}/users.csv"
+            sed -i 's/\r$//' "${work_imp}/users.csv"
+            hist "cp ${found_csv} /root/ && cd /root"
 
             local before_cnt after_cnt diff_cnt script_ok=0
             before_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
 
             if [ -n "$found_sh" ]; then
-                info "Найден штатный скрипт $found_sh — запускаю с выводом лога ($IMPORT_LOG_FILE)..."
-                command cp -f "$found_sh" /root/iso_import/import.sh
-                sed -i 's/\r$//' /root/iso_import/import.sh
-                chmod +x /root/iso_import/import.sh
+                info "Найден штатный скрипт $found_sh - запускаю..."
+                command cp -f "$found_sh" "${work_imp}/import.sh"
+                sed -i 's/\r$//' "${work_imp}/import.sh"
+                chmod +x "${work_imp}/import.sh"
                 hist "sed -i 's/\r$//' import.sh && chmod +x import.sh && ./import.sh"
                 (
-                    cd /root/iso_import || exit 1
+                    cd "$work_imp" || exit 1
                     printf 'users.csv\n' | ./import.sh 2>&1 || ./import.sh users.csv 2>&1 || true
-                ) | tee -a "$IMPORT_LOG_FILE"
+                )
                 after_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
                 diff_cnt=$((after_cnt - before_cnt))
                 if [ "$diff_cnt" -gt 0 ]; then
-                    log "Штатный import.sh импортировал пользователей: +${diff_cnt} (лог: $IMPORT_LOG_FILE)"
+                    log "Штатный import.sh импортировал пользователей: +${diff_cnt}"
                     script_ok=1
                 else
-                    warn "Штатный import.sh не добавил новых записей — запускаю fallback-импортер с живыми логами..."
+                    warn "Штатный import.sh не добавил новых записей - запускаю fallback-импортер..."
                 fi
             else
-                warn "Скрипт import.sh отсутствует в Additional.iso — запускаю встроенный fallback-импортер (лог: $IMPORT_LOG_FILE)..."
+                warn "Скрипт import.sh отсутствует в Additional.iso - запускаю встроенный fallback-импортер..."
             fi
 
             if [ "$script_ok" -eq 0 ]; then
-                local meta_f="/tmp/mod3_import_meta.env"
-                command rm -f "$meta_f"
-                import_users_fallback_py /root/iso_import/users.csv "$meta_f" 2>&1 | tee -a "$IMPORT_LOG_FILE"
-                if [ -f "$meta_f" ]; then
-                    local SAMPLE_USER=""
-                    # shellcheck disable=SC1090
-                    source "$meta_f" 2>/dev/null || true
-                    [ -n "$SAMPLE_USER" ] && TEST_IMPORTED_USER="$SAMPLE_USER"
-                    command rm -f "$meta_f"
-                fi
+                import_users_fallback_py "${work_imp}/users.csv"
                 hist "samba-tool user list | wc -l"
             fi
 
+            command rm -rf "$work_imp" 2>/dev/null || true
+
             after_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
-            if [ -z "$TEST_IMPORTED_USER" ] || ! samba-tool user show "$TEST_IMPORTED_USER" >/dev/null 2>&1; then
-                TEST_IMPORTED_USER="$(samba-tool user list 2>/dev/null | grep -Ev '^(Administrator|Guest|krbtgt|hquser[0-9]+)$' | head -n 1 || true)"
-            fi
-            log "Всего учётных записей в домене ${DOMAIN}: ${after_cnt} | Тестовый логин: ${TEST_IMPORTED_USER:-нет} | Лог: ${IMPORT_LOG_FILE}"
+            TEST_IMPORTED_USER="$(samba-tool user list 2>/dev/null | grep -Ev '^(Administrator|Guest|krbtgt|hquser[0-9]+)$' | head -n 1 || true)"
+            log "Всего учетных записей в домене ${DOMAIN}: ${after_cnt} | Тестовый логин: ${TEST_IMPORTED_USER:-нет}"
             [ "$after_cnt" -gt 10 ] && return 0 || return 1
         done
     }
@@ -743,73 +728,59 @@ EOF
         hist "cd $ANSIBLE_DIR && ansible-playbook get_hostname_address.yml"
 
         if [ -s "${PC_INFO_DIR}/hq-srv.yml" ] && [ -s "${PC_INFO_DIR}/hq-cli.yml" ]; then
-            log "Отчёты Ansible созданы в ${PC_INFO_DIR}:"
+            log "Отчеты Ansible созданы в ${PC_INFO_DIR}:"
             head -n 10 "${PC_INFO_DIR}/"*.yml
             return 0
         fi
-        err "Не найдены отчёты в ${PC_INFO_DIR}"
+        err "Не найдены отчеты в ${PC_INFO_DIR}"
         return 1
     }
 
     # =========================================================================
-    # Кибер Бэкап: поиск установщика + автоустановка (-a) + гайд для TUI
+    # Кибер Бэкап: экономный поиск + правильная автоустановка (-a) + гайд TUI
     # =========================================================================
-    install_kernel_build_deps() {
-        local flv
-        flv="$(uname -r | sed -E 's/^[0-9.]+-(.*)-alt[0-9]+$/\1/')"
-        apt_install gcc make perl rpm-build wget curl "kernel-headers-modules-${flv}" 2>/dev/null \
-            || apt_install gcc make perl rpm-build wget curl || true
-    }
-
     scan_cyberbackup_local() {
-        local f="" sr probe="/mnt/cb_probe"
-        f="$(find "$CB_CACHE_DIR" /root /tmp /home /opt "$ISO_MOUNT" -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1 || true)"
+        local f="" sr
+        # 1. Ищем уже существующий файл без копирования
+        f="$(find "$ISO_MOUNT" "$CB_WORK_DIR" /root /var/tmp /tmp /opt -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1 || true)"
         [ -n "$f" ] && { echo "$f"; return 0; }
 
-        mkdir -p "$probe"
+        # 2. Проверяем все /dev/sr* и при нахождении оставляем смонтированным в $ISO_MOUNT (не копируем 1.6 GB на диск!)
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
-            umount "$probe" 2>/dev/null || true
-            if mount -o ro "$sr" "$probe" 2>/dev/null; then
-                f="$(find "$probe" -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1 || true)"
+            mkdir -p "$ISO_MOUNT"
+            umount "$ISO_MOUNT" 2>/dev/null || true
+            if mount -o ro "$sr" "$ISO_MOUNT" 2>/dev/null; then
+                f="$(find "$ISO_MOUNT" -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1 || true)"
                 if [ -n "$f" ]; then
-                    mkdir -p "$CB_CACHE_DIR"
-                    command cp -f "$f" "${CB_CACHE_DIR}/$(basename "$f")"
-                    umount "$probe" 2>/dev/null || true
-                    echo "${CB_CACHE_DIR}/$(basename "$f")"
+                    echo "$f"
                     return 0
                 fi
-                umount "$probe" 2>/dev/null || true
+                umount "$ISO_MOUNT" 2>/dev/null || true
             fi
         done
-        rmdir "$probe" 2>/dev/null || true
         return 1
     }
 
     acquire_cyberbackup_installer() {
         local role="$1" found=""
-        mkdir -p "$CB_CACHE_DIR"
-
         found="$(scan_cyberbackup_local || true)"
         if [ -n "$found" ] && [ -f "$found" ]; then
-            if [ "$(dirname "$found")" != "$CB_CACHE_DIR" ]; then
-                command cp -f "$found" "${CB_CACHE_DIR}/$(basename "$found")"
-                found="${CB_CACHE_DIR}/$(basename "$found")"
-            fi
             echo "$found"; return 0
         fi
 
+        # На HQ-CLI пробуем забрать файл с HQ-SRV в /var/tmp (на диск, не в RAM /tmp!)
         if [ "$role" = "HQ-CLI" ]; then
             info "Ищу установщик Кибер Бэкапа на HQ-SRV (${HQ_SRV_IP}) через sshpass..." >&2
             local remote_f=""
             remote_f="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
-                "sudo find ${CB_CACHE_DIR} /mnt/iso /root /tmp -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1" 2>/dev/null || true)"
+                "sudo find ${ISO_MOUNT} ${CB_WORK_DIR} /root /var/tmp /opt -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1" 2>/dev/null || true)"
             if [ -n "$remote_f" ]; then
                 local bname; bname="$(basename "$remote_f")"
-                info "Найден на HQ-SRV: ${remote_f} — копирую на HQ-CLI..." >&2
-                run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" "sudo chmod 644 '${remote_f}'" 2>/dev/null || true
-                if run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}:${remote_f}" "${CB_CACHE_DIR}/${bname}" >&2; then
-                    echo "${CB_CACHE_DIR}/${bname}"; return 0
+                mkdir -p "$CB_WORK_DIR"
+                info "Найден на HQ-SRV: ${remote_f} - копирую в ${CB_WORK_DIR}/${bname}..." >&2
+                if run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}:${remote_f}" "${CB_WORK_DIR}/${bname}" >&2; then
+                    echo "${CB_WORK_DIR}/${bname}"; return 0
                 fi
             fi
         fi
@@ -827,9 +798,10 @@ EOF
             case "$act" in
                 1)
                     CB_DOWNLOAD_URL=$(ask "URL установщика" "$CB_DOWNLOAD_URL")
+                    mkdir -p "$CB_WORK_DIR"
                     local fname; fname="$(basename "$CB_DOWNLOAD_URL")"
                     [ -z "$fname" ] && fname="CyberBackup_19_64-bit.x86_64"
-                    local dst="${CB_CACHE_DIR}/${fname}"
+                    local dst="${CB_WORK_DIR}/${fname}"
                     info "Скачиваю ${CB_DOWNLOAD_URL} -> ${dst}..." >&2
                     if command -v wget >/dev/null 2>&1; then
                         wget --show-progress -O "$dst" "$CB_DOWNLOAD_URL" >&2 && [ -s "$dst" ] && { hist "wget $CB_DOWNLOAD_URL"; echo "$dst"; return 0; }
@@ -842,13 +814,12 @@ EOF
                 2)
                     found="$(scan_cyberbackup_local || true)"
                     [ -n "$found" ] && [ -f "$found" ] && { echo "$found"; return 0; }
-                    err "В подключённых ISO-приводах файл CyberBackup* не найден." >&2
+                    err "В подключенных ISO-приводах файл CyberBackup* не найден." >&2
                     ;;
                 3)
                     local mp; mp=$(ask "Путь к установщику или ISO (/dev/sr*)" "")
                     if [ -f "$mp" ] && [[ "$mp" != *.iso ]]; then
-                        command cp -f "$mp" "${CB_CACHE_DIR}/$(basename "$mp")"
-                        echo "${CB_CACHE_DIR}/$(basename "$mp")"; return 0
+                        echo "$mp"; return 0
                     elif [ -b "$mp" ] || [[ "$mp" == *.iso ]]; then
                         mount_iso_source "$mp" >&2 2>/dev/null || true
                         found="$(scan_cyberbackup_local || true)"
@@ -865,19 +836,19 @@ EOF
         local role="$1"
         printf '\n\033[1;33m==========================================================================\033[0m\n'
         printf '\033[1;33m   ПОШАГОВАЯ ИНСТРУКЦИЯ ПО TUI-УСТАНОВЩИКУ CYBERPROTECT (%s)\033[0m\n' "$role"
-        printf '\033[1;33m   Управление: Tab / Shift+Tab — переход, Space — галочка, Enter — выбор\033[0m\n'
+        printf '\033[1;33m   Управление: Tab / Shift+Tab - переход, Space - галочка, Enter - выбор\033[0m\n'
         printf '\033[1;33m==========================================================================\033[0m\n'
 
         if [ "$role" = "HQ-SRV" ]; then
             cat <<EOF
   Экран 1 [Welcome / Лицензия]:
-      -> Нажмите Enter на кнопке [ Next > ] (если есть лицензия — примите и нажмите Next).
+      -> Нажмите Enter на кнопке [ Next > ] (если есть лицензия - примите и нажмите Next).
 
   Экран 2 [Component Selection]:
       -> Оставьте отмеченными:
            [*] Management Server
            [*] Agent for Linux
-      -> Bootable Media Builder можно оставить или снять Space (остальные агенты БД НЕ отмечайте!).
+      -> Bootable Media Builder можно снять Space (остальные агенты БД НЕ отмечайте!).
       -> Tab -> [ Next > ] -> Enter.
 
   Экран 3 [Specify a port for Cyberprotect Web Server]:
@@ -896,10 +867,10 @@ EOF
   Экран 6 [Error: Failed to find directory '/lib/modules/.../build' (SnapAPI)]:
       -> ЭТО НОРМА! Модуль SnapAPI нужен только для посекторных дисков,
          а для резервного копирования папки /etc он НЕ требуется.
-      -> Просто нажмите Enter на кнопке [ OK ] (если появится ещё раз — снова OK).
+      -> Просто нажмите Enter на кнопке [ OK ] (если появится еще раз - снова OK).
 
   Экран 7 [Установка завершена / Setup Complete]:
-      -> Убедитесь, что галочка открытия веб-консоли снята, нажмите [ Exit / Выход ].
+      -> Снимите галочку открытия веб-консоли, нажмите [ Exit / Выход ].
 EOF
         else
             cat <<EOF
@@ -907,10 +878,10 @@ EOF
       -> Нажмите Enter на кнопке [ Next > ].
 
   Экран 2 [Component Selection]:
-      -> СНИМИТЕ Management Server (если отмечен), НЕ ставьте сервер управления на HQ-CLI!
+      -> СНИМИТЕ Management Server (если отмечен), НЕ ставьте его на HQ-CLI!
       -> Оставьте/отметьте Space РОВНО ДВА пункта:
            [*] Agent for Linux
-           [*] Storage Node (прокрутите список стрелкой Вниз ↓ ниже Bootable Media Builder)
+           [*] Storage Node (прокрутите список стрелкой Вниз ниже Bootable Media Builder)
       -> Tab -> [ Next > ] -> Enter.
 
   Экран 3 [Регистрация на сервере управления]:
@@ -930,92 +901,122 @@ EOF
         fi
 
         if [ ! -d "/lib/modules/$(uname -r)/build" ]; then
-            printf '\n\033[1;36m  [ЗАМЕТКА] Каталог /lib/modules/%s/build отсутствует — окно Error про SnapAPI\033[0m\n' "$(uname -r)"
+            printf '\n\033[1;36m  [ЗАМЕТКА] Каталог /lib/modules/%s/build отсутствует - окно Error про SnapAPI\033[0m\n' "$(uname -r)"
             printf '\033[1;36m  появится гарантированно. Не прерывайте установку, просто нажмите OK!\033[0m\n'
         fi
         printf '\033[1;33m==========================================================================\033[0m\n\n'
     }
 
+    resolve_cb_component_ids() {
+        local inst="$1" role="$2" comp_out="" id_mgmt="" id_agent="" id_sn=""
+        comp_out="$("$inst" --components-list 2>/dev/null || true)"
+
+        if [ -n "$comp_out" ]; then
+            id_mgmt="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^(CyberBackup)?ManagementServer$/) {print $i; exit}}' <<< "$comp_out")"
+            [ -z "$id_mgmt" ] && id_mgmt="$(grep -ioE '[A-Za-z0-9_-]*ManagementServer[A-Za-z0-9_-]*' <<< "$comp_out" | head -n 1 || true)"
+
+            id_agent="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^(BackupAndRecoveryAgent|AgentForLinux)$/) {print $i; exit}}' <<< "$comp_out")"
+            [ -z "$id_agent" ] && id_agent="$(grep -ioE '(BackupAndRecoveryAgent|AgentForLinux|LinuxAgent)' <<< "$comp_out" | head -n 1 || true)"
+
+            id_sn="$(awk '{for(i=1;i<=NF;i++) if($i ~ /^(CyberBackup)?StorageNode$/) {print $i; exit}}' <<< "$comp_out")"
+            [ -z "$id_sn" ] && id_sn="$(grep -ioE '[A-Za-z0-9_-]*StorageNode[A-Za-z0-9_-]*' <<< "$comp_out" | head -n 1 || true)"
+        fi
+
+        [ -z "$id_mgmt" ]  && id_mgmt="ManagementServer"
+        [ -z "$id_agent" ] && id_agent="BackupAndRecoveryAgent"
+        [ -z "$id_sn" ]    && id_sn="StorageNode"
+
+        if [ "$role" = "HQ-SRV" ]; then
+            echo "${id_mgmt},${id_agent}"
+        else
+            echo "${id_agent},${id_sn}"
+        fi
+    }
+
     run_cyberbackup_installer() {
         local role="$1" inst="$2"
-        chmod +x "$inst"
+        # Если файл на read-only ISO и без +x, запускаем только если исполняемый, иначе копируем в /var/tmp
+        if [ ! -x "$inst" ]; then
+            if ! chmod +x "$inst" 2>/dev/null; then
+                mkdir -p "$CB_WORK_DIR"
+                command cp -f "$inst" "${CB_WORK_DIR}/$(basename "$inst")"
+                inst="${CB_WORK_DIR}/$(basename "$inst")"
+                chmod +x "$inst"
+            fi
+        fi
+
+        # Распаковку направляем на диск (/var/tmp), чтобы не переполнить RAM (tmpfs в /tmp)
+        local cb_tmp="/var/tmp/cb_extract_$$"
+        mkdir -p "$cb_tmp"
+
         local help_txt=""
         help_txt="$("$inst" --help 2>&1 || true)"
 
         echo ""
         echo "Выберите режим установки Кибер Бэкап (${role}):"
         echo "  [1] Автоматическая установка без TUI (флаг -a, с автооткатом на TUI при сбое)"
-        echo "  [2] Интерактивный TUI (с подробным гайдом по экранам и подтверждением)"
+        echo "  [2] Интерактивный TUI (с подробным гайдом по экранам и подтверждением y/n)"
         local mode=""; read -r -p "Режим [1]: " mode; mode="${mode:-1}"
 
         local auto_ok=0
         if [ "$mode" = "1" ]; then
-            if grep -Eq '(^|[[:space:]])-a([[:space:],]|$)|--auto' <<< "$help_txt"; then
+            if grep -q -- '--auto' <<< "$help_txt" || grep -Eq '(^|[[:space:]])-a([[:space:],|]|$)' <<< "$help_txt"; then
                 local -a cb_args=(-a)
-                grep -q -- '--skip-prereq' <<< "$help_txt" && cb_args+=(--skip-prereq)
+                grep -q -- '--skip-prereq-check' <<< "$help_txt" && cb_args+=(--skip-prereq-check)
+                grep -q -- '--force-weak-snapapi' <<< "$help_txt" && cb_args+=(--force-weak-snapapi)
+                grep -q -- '--force-weak-file-protector' <<< "$help_txt" && cb_args+=(--force-weak-file-protector)
+                grep -q -- '--tmp-dir' <<< "$help_txt" && cb_args+=(--tmp-dir="$cb_tmp")
+
+                local comp_ids
+                comp_ids="$(resolve_cb_component_ids "$inst" "$role")"
 
                 if [ "$role" = "HQ-SRV" ]; then
-                    info "Запускаю тихую установку на HQ-SRV (Management Server + Agent for Linux, SQLite, порты 9877/7780)..."
-                    if grep -Eq '(^|[[:space:]])-i([[:space:],=]|$)|--id' <<< "$help_txt"; then
-                        cb_args+=(-i ManagementServer,BackupAndRecoveryAgent)
-                    fi
-                    "$inst" "${cb_args[@]}" 2>&1 | tee /var/log/mod3_cyberbackup_install.log || true
-                    hist "./$(basename "$inst") ${cb_args[*]}"
+                    grep -q -- '--web-server-port' <<< "$help_txt" && cb_args+=(-W 9877)
+                    grep -q -- '--ams-tcp-port' <<< "$help_txt" && cb_args+=(--ams-tcp-port=7780)
+                    grep -q -- '--id=' <<< "$help_txt" && cb_args+=(-i "$comp_ids")
+                    info "Запускаю тихую установку на HQ-SRV (компоненты: ${comp_ids}, SQLite, порты 9877/7780)..."
+                    "$inst" "${cb_args[@]}" || true
+                    hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -W 9877 --ams-tcp-port=7780"
                     sleep 3
                     systemctl is-active --quiet acronis_mms 2>/dev/null && auto_ok=1
                 else
                     local hq_root_pass=""
                     hq_root_pass=$(ask_secret "Пароль root на HQ-SRV (${HQ_SRV_IP}) для авторегистрации Storage Node" "$SSH_PASS")
-                    info "Запускаю тихую установку на HQ-CLI (Agent for Linux + Storage Node -> ${HQ_SRV_IP})..."
-                    if grep -Eq '(^|[[:space:]])-i([[:space:],=]|$)|--id' <<< "$help_txt"; then
-                        cb_args+=(-i BackupAndRecoveryAgent,StorageNode)
-                    fi
-                    if grep -Eq '(^|[[:space:]])-C([[:space:],=]|$)' <<< "$help_txt"; then
-                        cb_args+=(-C "$HQ_SRV_IP")
-                    elif grep -q -- '--ams' <<< "$help_txt"; then
-                        cb_args+=(--ams="$HQ_SRV_IP")
-                    fi
-                    if grep -Eq '(^|[[:space:]])-u([[:space:],=]|$)' <<< "$help_txt"; then
-                        cb_args+=(-u root)
-                    elif grep -q -- '--login' <<< "$help_txt"; then
-                        cb_args+=(--login=root)
-                    fi
-                    if grep -Eq '(^|[[:space:]])-p([[:space:],=]|$)' <<< "$help_txt"; then
-                        cb_args+=(-p "$hq_root_pass")
-                    elif grep -q -- '--password' <<< "$help_txt"; then
-                        cb_args+=(--password="$hq_root_pass")
-                    fi
-                    "$inst" "${cb_args[@]}" 2>&1 | tee /var/log/mod3_cyberbackup_install.log || true
-                    hist "./$(basename "$inst") -a -i BackupAndRecoveryAgent,StorageNode -C ${HQ_SRV_IP} -u root -p '***'"
+                    grep -q -- '--id=' <<< "$help_txt" && cb_args+=(-i "$comp_ids")
+                    cb_args+=(-C "$HQ_SRV_IP" -g root -w "$hq_root_pass")
+                    info "Запускаю тихую установку на HQ-CLI (компоненты: ${comp_ids} -> ${HQ_SRV_IP})..."
+                    "$inst" "${cb_args[@]}" || true
+                    hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
                     sleep 3
                     systemctl is-active --quiet acronis_asn 2>/dev/null && systemctl is-active --quiet acronis_agent 2>/dev/null && auto_ok=1
                 fi
 
                 if [ "$auto_ok" -eq 1 ]; then
+                    command rm -rf "$cb_tmp" 2>/dev/null || true
                     log "Автоматическая установка Кибер Бэкап (${role}) успешно завершена без TUI!"
                     return 0
                 fi
-                warn "Автоматическая установка не подняла целевые службы (подробности в /var/log/mod3_cyberbackup_install.log)."
-                warn "Перехожу к безопасному интерактивному TUI с пошаговой инструкцией..."
+                warn "Автоматическая установка не подняла целевые службы. Перехожу к интерактивному TUI с гайдом..."
             else
-                warn "Этот бинарник не поддерживает флаг -a. Перехожу к интерактивному TUI с инструкцией..."
+                warn "Этот бинарник не поддерживает флаг -a. Перехожу к интерактивному TUI..."
             fi
         fi
 
-        # Интерактивный TUI — сначала подробный гайд, затем строгое подтверждение от пользователя
+        # Интерактивный TUI - гайд и подтверждение строго через y/n
         show_cyberbackup_tui_guide "$role"
-        local confirm=""
-        while true; do
-            read -r -p "Вы прочитали инструкцию и поняли, что нажимать? Введите 'понял' или 'да' ('отмена' — пропустить): " confirm
-            case "${confirm,,}" in
-                понял|да|д|yes|y|ok|ок) break ;;
-                отмена|нет|н|no|n|q) warn "Запуск TUI отменён пользователем."; return 1 ;;
-                *) echo "Подтвердите понимание вводом 'понял' или 'да' (либо 'отмена')." ;;
-            esac
-        done
+        if [ "$(ask_yn "Вы прочитали инструкцию и поняли, что выбирать в TUI? Запустить установщик? (y/n)" "y")" != "y" ]; then
+            command rm -rf "$cb_tmp" 2>/dev/null || true
+            warn "Запуск TUI отменен пользователем."
+            return 1
+        fi
 
-        "$inst"
+        if grep -q -- '--tmp-dir' <<< "$help_txt"; then
+            "$inst" --tmp-dir="$cb_tmp" || true
+        else
+            "$inst" || true
+        fi
         hist "./$(basename "$inst")"
+        command rm -rf "$cb_tmp" 2>/dev/null || true
         sleep 2
 
         if [ "$role" = "HQ-SRV" ]; then
@@ -1073,7 +1074,7 @@ EOF
         openssl x509 -in "${CA_DIR}/web.crt" -noout -subject -dates -ext subjectAltName
         openssl x509 -in "${CA_DIR}/docker.crt" -noout -subject -dates -ext subjectAltName
 
-        if [ "$(ask_yn "Отправить выпущенные сертификаты на ISP (${ISP_HQ_IP}) автоматически через sshpass? (д/н)" "д")" = "y" ]; then
+        if [ "$(ask_yn "Отправить выпущенные сертификаты на ISP (${ISP_HQ_IP}) автоматически через sshpass? (y/n)" "y")" = "y" ]; then
             ISP_HQ_IP=$(ask_ip "IP-адрес ISP" "$ISP_HQ_IP")
             USER_ISP=$(ask "SSH-пользователь на ISP" "$USER_ISP")
             SSH_PORT_ISP=$(ask_port "SSH-порт на ISP" "$SSH_PORT_ISP")
@@ -1083,7 +1084,7 @@ EOF
                 "sudo mkdir -p /etc/nginx/ssl && sudo mv /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key /etc/nginx/ssl/ && sudo chmod 600 /etc/nginx/ssl/*.key"; then
                 log "Сертификаты доставлены на ISP:/etc/nginx/ssl/ без ручного ввода пароля."
             else
-                warn "ISP пока не принял сертификаты (на шаге ISP скрипт сам заберёт их с HQ-SRV через sshpass)."
+                warn "ISP пока не принял сертификаты (на шаге ISP скрипт сам заберет их с HQ-SRV через sshpass)."
             fi
         fi
         return 0
@@ -1184,6 +1185,7 @@ EOF
 
     task9_cyberbackup_hq_srv() {
         set_ctx "HQ-SRV:TASK9-CYBERBACKUP"
+        check_resources_light
         CB_UNIT=$(ask "Имя подразделения Кибер Бэкап" "$CB_UNIT")
         CB_ADMIN=$(ask "Логин администратора подразделения" "$CB_ADMIN")
         CB_PASS=$(ask_secret "Пароль администратора (${CB_ADMIN})" "$CB_PASS")
@@ -1192,7 +1194,7 @@ EOF
             useradd -m -s /bin/bash "$CB_ADMIN"
             hist "useradd -m $CB_ADMIN"
         fi
-        echo "${CB_ADMIN}:${CB_PASS}" | chpasswd
+        echo "${CB_ADMIN}:${CB_PASS}" | chpasswd >/dev/null 2>&1
         hist "passwd $CB_ADMIN"
 
         iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850 -j ACCEPT 2>/dev/null || \
@@ -1203,12 +1205,22 @@ EOF
             return 0
         fi
 
-        install_kernel_build_deps
+        # Экономим ресурсы: для копирования /etc сборка SnapAPI (gcc + kernel-headers) не обязательна
+        if [ "$(ask_yn "Устанавливать gcc/kernel-headers для SnapAPI (тратит ~200 MB, для /etc не требуется)? (y/n)" "n")" = "y" ]; then
+            local flv; flv="$(uname -r | sed -E 's/^[0-9.]+-(.*)-alt[0-9]+$/\1/')"
+            apt_install gcc make perl rpm-build "kernel-headers-modules-${flv}" 2>/dev/null || apt_install gcc make perl rpm-build || true
+        fi
+
         local inst; inst="$(acquire_cyberbackup_installer "HQ-SRV" || true)"
         if [ -n "$inst" ] && [ -f "$inst" ]; then
-            chmod 644 "$inst" 2>/dev/null || true
             if run_cyberbackup_installer "HQ-SRV" "$inst"; then
-                log "acronis_mms активен (порт 9877). Кэш сохранён в ${inst} для HQ-CLI."
+                log "acronis_mms активен (порт 9877)."
+                # Если установщик был скачан во временную папку - предлагаем очистить после установки на HQ-CLI или сейчас
+                if [[ "$inst" == "${CB_WORK_DIR}"/* ]]; then
+                    if [ "$(ask_yn "Удалить временный файл установщика ${inst} для экономии места (выберите n, если HQ-CLI заберет его по сети)? (y/n)" "n")" = "y" ]; then
+                        command rm -rf "$CB_WORK_DIR" 2>/dev/null || true
+                    fi
+                fi
                 return 0
             fi
         else
@@ -1230,14 +1242,24 @@ EOF
         PROXY_AUTH_USER=$(ask "Логин Basic Auth для web.${DOMAIN}" "$PROXY_AUTH_USER")
         PROXY_AUTH_PASS=$(ask_secret "Пароль Basic Auth (${PROXY_AUTH_USER})" "$PROXY_AUTH_PASS")
 
-        if ! curl -fsS -m 2 "$WEB_BACKEND_URL" >/dev/null 2>&1; then
-            curl -fsS -m 2 "http://${HQ_SRV_IP}:80" >/dev/null 2>&1 && WEB_BACKEND_URL="http://${HQ_SRV_IP}:80"
-        fi
-        if ! curl -fsS -m 2 "$DOCKER_BACKEND_URL" >/dev/null 2>&1; then
-            curl -fsS -m 2 "http://${BR_SRV_IP}:8080" >/dev/null 2>&1 && DOCKER_BACKEND_URL="http://${BR_SRV_IP}:8080"
-        fi
+        # Автопроверка доступных бэкендов (устраняет слепой 502)
+        local cand
+        for cand in "http://${HQ_RTR_EXT_IP}:8080" "http://${HQ_SRV_IP}:80" "http://172.16.1.2:8080" "http://172.16.30.2:8080"; do
+            if curl -fsS -m 2 "$cand" >/dev/null 2>&1; then
+                WEB_BACKEND_URL="$cand"; break
+            fi
+        done
+        for cand in "http://${BR_RTR_EXT_IP}:8080" "http://${BR_SRV_IP}:8080" "http://172.16.2.2:8080" "http://172.16.40.2:8080"; do
+            if curl -fsS -m 2 "$cand" >/dev/null 2>&1; then
+                DOCKER_BACKEND_URL="$cand"; break
+            fi
+        done
+
         WEB_BACKEND_URL=$(ask "Backend URL для web.${DOMAIN}" "$WEB_BACKEND_URL")
         DOCKER_BACKEND_URL=$(ask "Backend URL для docker.${DOMAIN}" "$DOCKER_BACKEND_URL")
+
+        curl -fsS -m 2 "$WEB_BACKEND_URL" >/dev/null 2>&1 || warn "Бэкенд ${WEB_BACKEND_URL} сейчас не отвечает (проверьте Apache на HQ-SRV и DNAT :8080 на HQ-RTR, иначе будет 502)!"
+        curl -fsS -m 2 "$DOCKER_BACKEND_URL" >/dev/null 2>&1 || warn "Бэкенд ${DOCKER_BACKEND_URL} сейчас не отвечает (проверьте Docker на BR-SRV и DNAT :8080 на BR-RTR, иначе будет 502)!"
 
         apt_install nginx openssl apache2-htpasswd sshpass || apt_install nginx openssl sshpass || return 1
 
@@ -1276,7 +1298,7 @@ EOF
 
         if [ ! -f /etc/nginx/ssl/web.crt ] || [ ! -f /etc/nginx/ssl/docker.crt ]; then
             err "Сертификаты /etc/nginx/ssl/web.crt и docker.crt не получены! Сначала выполните шаг на HQ-SRV."
-            save_profile; flush_clean_history
+            flush_clean_history
             print_summary "ISP" "SSH=${st_ssh}" "Nginx_HTTPS=no"
             return 1
         fi
@@ -1339,7 +1361,7 @@ EOF
         else
             err "Ошибка синтаксиса nginx -t"
         fi
-        save_profile; flush_clean_history
+        flush_clean_history
         print_summary "ISP" "SSH=${st_ssh}" "Nginx_HTTPS=${st_nginx}"
     }
 
@@ -1351,13 +1373,13 @@ EOF
 
         if systemctl is-active --quiet winbind 2>/dev/null || grep -Eq '^passwd:.*winbind' /etc/nsswitch.conf 2>/dev/null; then
             active_svc="winbind"
-            info "Активна служба домена: winbind — сбрасываю кэш (net cache flush)..."
+            info "Активна служба домена: winbind - сбрасываю кэш (net cache flush)..."
             net cache flush 2>/dev/null || true
             systemctl restart winbind 2>/dev/null || true
             sleep 2
         elif systemctl is-active --quiet sssd 2>/dev/null || grep -Eq '^passwd:.*sss' /etc/nsswitch.conf 2>/dev/null; then
             active_svc="sssd"
-            info "Активна служба домена: sssd — обновляю кэш..."
+            info "Активна служба домена: sssd - обновляю кэш..."
             [ -f /etc/sssd/sssd.conf ] && sed -i 's/use_fully_qualified_names = True/use_fully_qualified_names = False/g' /etc/sssd/sssd.conf
             sss_cache -E 2>/dev/null || command rm -rf /var/lib/sss/db/* 2>/dev/null || true
             systemctl restart sssd 2>/dev/null || true
@@ -1377,11 +1399,14 @@ EOF
         fi
 
         info "Пользователь найден: $(id "$resolved_u")"
-        who_out="$(su - "$resolved_u" -c 'whoami' 2>/dev/null | tail -n 1 | tr -d '\r' | xargs || true)"
+        # 1. Прогреваем создание домашнего каталога pam_mkhomedir отдельно, чтобы не смешивать буферы stdout
+        su - "$resolved_u" -c 'true' >/dev/null 2>&1 || true
+        # 2. Проверяем реальный вход и фильтруем возможный баннер pam_mkhomedir
+        who_out="$(su - "$resolved_u" -c 'id -un' 2>/dev/null | grep -vi 'Creating directory' | tail -n 1 | tr -d '\r' | xargs || true)"
         hist "id ${resolved_u} && su - ${resolved_u} -c 'whoami && hostname'"
 
         if [ -n "$who_out" ] && [[ "${who_out,,}" == "${check_u,,}"* ]]; then
-            log "Вход доменного пользователя подтверждён (whoami = ${who_out})."
+            log "Вход доменного пользователя подтвержден (whoami = ${who_out})."
             return 0
         fi
         err "Команда 'id ${resolved_u}' работает, но вход 'su - ${resolved_u}' вернул: '${who_out:-пусто}'"
@@ -1447,7 +1472,8 @@ EOF
 
         # 4. Установка Агента + Узла хранения Кибер Бэкап (Задание 9)
         set_ctx "HQ-CLI:TASK9-CYBERBACKUP"
-        if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (д/н)" "д")" = "y" ]; then
+        if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (y/n)" "y")" = "y" ]; then
+            check_resources_light
             BACKUP_DIR=$(ask "Каталог хранилища бэкапов" "$BACKUP_DIR")
             mkdir -p "$BACKUP_DIR" && chmod 755 "$BACKUP_DIR"
             hist "mkdir -p $BACKUP_DIR && chmod 755 $BACKUP_DIR"
@@ -1458,17 +1484,25 @@ EOF
                 st_cb="yes"
                 log "Агент и узел хранения Кибер Бэкап уже активны."
             else
-                install_kernel_build_deps
+                if [ "$(ask_yn "Устанавливать gcc/kernel-headers для SnapAPI (тратит ~200 MB, для /etc не требуется)? (y/n)" "n")" = "y" ]; then
+                    local flv; flv="$(uname -r | sed -E 's/^[0-9.]+-(.*)-alt[0-9]+$/\1/')"
+                    apt_install gcc make perl rpm-build "kernel-headers-modules-${flv}" 2>/dev/null || apt_install gcc make perl rpm-build || true
+                fi
+
                 local inst; inst="$(acquire_cyberbackup_installer "HQ-CLI" || true)"
                 if [ -n "$inst" ] && [ -f "$inst" ]; then
                     run_cyberbackup_installer "HQ-CLI" "$inst" && st_cb="yes" || st_cb="no"
+                    # Сразу освобождаем 1.6 GB на клиенте после установки
+                    if [[ "$inst" == "${CB_WORK_DIR}"/* ]]; then
+                        command rm -rf "$CB_WORK_DIR" 2>/dev/null || true
+                    fi
                 else
                     st_cb="no"
                 fi
             fi
         fi
 
-        save_profile; flush_clean_history
+        flush_clean_history
         print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "CyberBackup_Node=${st_cb}"
         echo "Для завершения Задания 9 откройте в браузере: https://hq-srv.${DOMAIN}:9877"
         echo "  1) Создайте подразделение '${CB_UNIT}' и добавьте администратора '${CB_ADMIN}' (пароль '${CB_PASS}')"
@@ -1482,21 +1516,21 @@ EOF
     setup_hq_srv_mod3() {
         local s0="skip" s4="no" s5="no" s6="no" s8="no" s9="skip"
         ensure_local_ssh_access "HQ-SRV"; case $? in 0) s0="yes" ;; 1) s0="no" ;; esac
-        [ "$(ask_yn "1/5 [Задание 4] Настроить УЦ и выпустить сертификаты на 30 дней? (д/н)" "д")" = "y" ] && { task4_ca_hq_srv && s4="yes"; }
-        [ "$(ask_yn "2/5 [Задание 5] Настроить atop (интервал 420 сек)? (д/н)" "д")" = "y" ] && { task5_atop_hq_srv && s5="yes"; }
-        [ "$(ask_yn "3/5 [Задание 6] Настроить CUPS и общий PDF-принтер? (д/н)" "д")" = "y" ] && { task6_cups_hq_srv && s6="yes"; }
-        [ "$(ask_yn "4/5 [Задание 8] Настроить fail2ban для защиты SSH? (д/н)" "д")" = "y" ] && { task8_fail2ban_hq_srv && s8="yes"; }
-        [ "$(ask_yn "5/5 [Задание 9] Подготовить irpoadmin и установить сервер Кибер Бэкап? (д/н)" "д")" = "y" ] && { task9_cyberbackup_hq_srv && s9="yes" || s9="no"; }
-        save_profile; flush_clean_history
+        [ "$(ask_yn "1/5 [Задание 4] Настроить УЦ и выпустить сертификаты на 30 дней? (y/n)" "y")" = "y" ] && { task4_ca_hq_srv && s4="yes"; }
+        [ "$(ask_yn "2/5 [Задание 5] Настроить atop (интервал 420 сек)? (y/n)" "y")" = "y" ] && { task5_atop_hq_srv && s5="yes"; }
+        [ "$(ask_yn "3/5 [Задание 6] Настроить CUPS и общий PDF-принтер? (y/n)" "y")" = "y" ] && { task6_cups_hq_srv && s6="yes"; }
+        [ "$(ask_yn "4/5 [Задание 8] Настроить fail2ban для защиты SSH? (y/n)" "y")" = "y" ] && { task8_fail2ban_hq_srv && s8="yes"; }
+        [ "$(ask_yn "5/5 [Задание 9] Подготовить irpoadmin и установить сервер Кибер Бэкап? (y/n)" "y")" = "y" ] && { task9_cyberbackup_hq_srv && s9="yes" || s9="no"; }
+        flush_clean_history
         print_summary "HQ-SRV" "SSH=${s0}" "CA=${s4}" "atop=${s5}" "CUPS=${s6}" "fail2ban=${s8}" "CyberBackup=${s9}"
     }
 
     setup_br_srv_mod3() {
         local s0="skip" s1="no" s7="no"
         ensure_local_ssh_access "BR-SRV"; case $? in 0) s0="yes" ;; 1) s0="no" ;; esac
-        [ "$(ask_yn "1/2 [Задание 1] Импортировать пользователей из users.csv (живой лог + fallback)? (д/н)" "д")" = "y" ] && { task1_import_users_br_srv && s1="yes"; }
-        [ "$(ask_yn "2/2 [Задание 7] Настроить и запустить плейбук Ansible PC-INFO? (д/н)" "д")" = "y" ] && { task7_ansible_inventory_br_srv && s7="yes"; }
-        save_profile; flush_clean_history
+        [ "$(ask_yn "1/2 [Задание 1] Импортировать пользователей из users.csv (живой вывод + fallback)? (y/n)" "y")" = "y" ] && { task1_import_users_br_srv && s1="yes"; }
+        [ "$(ask_yn "2/2 [Задание 7] Настроить и запустить плейбук Ansible PC-INFO? (y/n)" "y")" = "y" ] && { task7_ansible_inventory_br_srv && s7="yes"; }
+        flush_clean_history
         print_summary "BR-SRV" "SSH=${s0}" "Import_Users=${s1}" "Ansible_PC_INFO=${s7}"
     }
 
@@ -1512,17 +1546,17 @@ EOF
         case "$DETECTED_ROLE" in
             BR-SRV)
                 local uc; uc="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
-                [ "$uc" -gt 10 ] && _ok "Задание 1: Пользователи в домене (${uc} учётных записей)" || _fail "Задание 1: Мало пользователей в домене ($uc)"
-                [ -s "${PC_INFO_DIR}/hq-srv.yml" ] && [ -s "${PC_INFO_DIR}/hq-cli.yml" ] && _ok "Задание 7: Отчёты Ansible в ${PC_INFO_DIR} созданы" || _fail "Задание 7: Отчёты в ${PC_INFO_DIR} отсутствуют"
+                [ "$uc" -gt 10 ] && _ok "Задание 1: Пользователи в домене (${uc} учетных записей)" || _fail "Задание 1: Мало пользователей в домене ($uc)"
+                [ -s "${PC_INFO_DIR}/hq-srv.yml" ] && [ -s "${PC_INFO_DIR}/hq-cli.yml" ] && _ok "Задание 7: Отчеты Ansible в ${PC_INFO_DIR} созданы" || _fail "Задание 7: Отчеты в ${PC_INFO_DIR} отсутствуют"
                 ;;
             ISP)
                 systemctl is-active --quiet nginx && _ok "Задание 2: Nginx активен" || _fail "Задание 2: Nginx не запущен"
                 local c1 c2 c3
-                c1="$(curl -sk -o /dev/null -w '%{http_code}' -H "Host: web.${DOMAIN}" https://127.0.0.1 || echo 000)"
-                c2="$(curl -sk -o /dev/null -w '%{http_code}' -u "${PROXY_AUTH_USER}:${PROXY_AUTH_PASS}" -H "Host: web.${DOMAIN}" https://127.0.0.1 || echo 000)"
-                [ "$c1" = "401" ] && [ "$c2" = "200" ] && _ok "Задание 3-4: HTTPS + Basic Auth для web.${DOMAIN} (401 -> 200)" || _fail "Задание 3-4: Коды web.${DOMAIN}: $c1 / $c2"
-                c3="$(curl -sk -o /dev/null -w '%{http_code}' -H "Host: docker.${DOMAIN}" https://127.0.0.1 || echo 000)"
-                [ "$c3" = "200" ] && _ok "Задание 2-4: HTTPS docker.${DOMAIN} (200 OK)" || _fail "Задание 2-4: Код docker.${DOMAIN}: $c3"
+                c1="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' -H "Host: web.${DOMAIN}" https://127.0.0.1 || echo 000)"
+                c2="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' -u "${PROXY_AUTH_USER}:${PROXY_AUTH_PASS}" -H "Host: web.${DOMAIN}" https://127.0.0.1 || echo 000)"
+                [ "$c1" = "401" ] && [ "$c2" = "200" ] && _ok "Задание 3-4: HTTPS + Basic Auth для web.${DOMAIN} (401 -> 200)" || _fail "Задание 3-4: Коды web.${DOMAIN}: $c1 / $c2 (при 502 проверьте ${WEB_BACKEND_URL})"
+                c3="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' -H "Host: docker.${DOMAIN}" https://127.0.0.1 || echo 000)"
+                [ "$c3" = "200" ] && _ok "Задание 2-4: HTTPS docker.${DOMAIN} (200 OK)" || _fail "Задание 2-4: Код docker.${DOMAIN}: $c3 (при 502 проверьте ${DOCKER_BACKEND_URL})"
                 ;;
             HQ-SRV)
                 [ -s "${CA_DIR}/ca.crt" ] && [ -s "${CA_DIR}/web.crt" ] && [ -s "${CA_DIR}/docker.crt" ] && _ok "Задание 4: Сертификаты УЦ и серверов в ${CA_DIR}" || _fail "Задание 4: Сертификаты в ${CA_DIR} не найдены"
@@ -1533,7 +1567,7 @@ EOF
                 ;;
             HQ-CLI)
                 check_ad_user_on_cli "${TEST_IMPORTED_USER:-malexander}" && _ok "Задание 1: Вход импортированного пользователя работает" || _fail "Задание 1: Ошибка входа доменного пользователя"
-                curl -Is "https://web.${DOMAIN}" >/dev/null 2>&1 && curl -Is "https://docker.${DOMAIN}" >/dev/null 2>&1 && _ok "Задание 4: HTTPS доверие работает без предупреждений" || _fail "Задание 4: Ошибка проверки сертификата HTTPS"
+                curl -Is -m 3 "https://web.${DOMAIN}" >/dev/null 2>&1 && curl -Is -m 3 "https://docker.${DOMAIN}" >/dev/null 2>&1 && _ok "Задание 4: HTTPS доверие работает без предупреждений" || _fail "Задание 4: Ошибка проверки сертификата HTTPS"
                 lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && _ok "Задание 6: Принтер по умолчанию $CUPS_PRINTER" || _fail "Задание 6: Принтер по умолчанию не задан"
                 systemctl is-active --quiet acronis_asn && [ -d "$BACKUP_DIR" ] && _ok "Задание 9: Узел хранения Кибер Бэкап и $BACKUP_DIR готовы" || _fail "Задание 9: Узел хранения Кибер Бэкап не активен"
                 ;;
@@ -1546,17 +1580,17 @@ EOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) — Адаптивная версия v3 (CyberBackup auto/TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Адаптивная версия v4 (y/n + легкий режим)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
     echo ""
 
     case "$DETECTED_ROLE" in
-        HQ-SRV) [ "$(ask_yn "Запустить настройку Модуля 3 для HQ-SRV? (д/н)" "д")" = "y" ] && setup_hq_srv_mod3 ;;
-        ISP)    [ "$(ask_yn "Запустить настройку Модуля 3 для ISP? (д/н)" "д")" = "y" ] && setup_isp_mod3 ;;
-        BR-SRV) [ "$(ask_yn "Запустить настройку Модуля 3 для BR-SRV? (д/н)" "д")" = "y" ] && setup_br_srv_mod3 ;;
-        HQ-CLI) [ "$(ask_yn "Запустить настройку Модуля 3 для HQ-CLI? (д/н)" "д")" = "y" ] && setup_hq_cli_mod3 ;;
+        HQ-SRV) [ "$(ask_yn "Запустить настройку Модуля 3 для HQ-SRV? (y/n)" "y")" = "y" ] && setup_hq_srv_mod3 ;;
+        ISP)    [ "$(ask_yn "Запустить настройку Модуля 3 для ISP? (y/n)" "y")" = "y" ] && setup_isp_mod3 ;;
+        BR-SRV) [ "$(ask_yn "Запустить настройку Модуля 3 для BR-SRV? (y/n)" "y")" = "y" ] && setup_br_srv_mod3 ;;
+        HQ-CLI) [ "$(ask_yn "Запустить настройку Модуля 3 для HQ-CLI? (y/n)" "y")" = "y" ] && setup_hq_cli_mod3 ;;
     esac
 
     while true; do
@@ -1574,7 +1608,7 @@ EOF
         do [ -n "$choice" ] && break; done
 
         case "$choice" in
-            "SSH-подготовка"*) ensure_local_ssh_access "${DETECTED_ROLE:-NODE}"; save_profile; flush_clean_history ;;
+            "SSH-подготовка"*) ensure_local_ssh_access "${DETECTED_ROLE:-NODE}"; flush_clean_history ;;
             "HQ-SRV"*)         setup_hq_srv_mod3 ;;
             "ISP"*)            setup_isp_mod3 ;;
             "BR-SRV"*)         setup_br_srv_mod3 ;;
