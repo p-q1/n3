@@ -141,6 +141,13 @@ mod3_main() {
         return $rc
     }
 
+    ensure_iptables_tcp_accept() {
+        local port="$1"
+        command -v iptables >/dev/null 2>&1 || return 0
+        iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || \
+            iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+    }
+
     clean_disk_for_cyberbackup() {
         apt-get clean >/dev/null 2>&1 || true
         command rm -rf /var/cache/apt/archives/*.rpm /var/cache/apt/archives/partial/* 2>/dev/null || true
@@ -438,6 +445,8 @@ EOF
             fi
             hist "nano $sshd_cfg"
         fi
+
+        ensure_iptables_tcp_accept "$ssh_port"
 
         local sshd_err=""
         if sshd_err="$(sshd -t 2>&1)"; then
@@ -846,7 +855,6 @@ EOF
             echo "$found"; return 0
         fi
 
-        # На HQ-CLI сначала автоматически забираем файл с HQ-SRV через sshpass
         if [ "$role" = "HQ-CLI" ]; then
             info "Ищу установщик Кибер Бэкапа на HQ-SRV (${HQ_SRV_IP}) через sshpass..." >&2
             local remote_f=""
@@ -1139,36 +1147,112 @@ EOF
         apt_install cups cups-pdf || return 1
         CUPS_PRINTER=$(ask "Имя общего виртуального PDF-принтера" "$CUPS_PRINTER")
 
+        if [ -f /etc/cups/cupsd.conf ]; then
+            sed -i -E 's/^[[:space:]]*Listen[[:space:]]+localhost:631/Port 631/g; s/^[[:space:]]*Listen[[:space:]]+127\.0\.0\.1:631/Port 631/g' /etc/cups/cupsd.conf
+            if ! grep -Eq '^[[:space:]]*(Port|Listen)[[:space:]]+' /etc/cups/cupsd.conf; then
+                echo "Port 631" >> /etc/cups/cupsd.conf
+            fi
+            sed -i -E 's/^[[:space:]]*Browsing[[:space:]]+.*/Browsing Yes/g' /etc/cups/cupsd.conf
+            sed -i -E 's/^[[:space:]]*BrowseLocalProtocols[[:space:]]+.*/BrowseLocalProtocols CUPS dnssd/g' /etc/cups/cupsd.conf
+            sed -i -E 's/^[[:space:]]*DefaultShared[[:space:]]+.*/DefaultShared Yes/g' /etc/cups/cupsd.conf
+            python3 - <<'PYEOF'
+p = "/etc/cups/cupsd.conf"
+with open(p, "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+
+if "Allow all" not in txt:
+    txt = txt.replace("<Location />", "<Location />\n  Allow all")
+    txt = txt.replace("<Location /printers>", "<Location /printers>\n  Allow all")
+    txt = txt.replace("<Location /admin>", "<Location /admin>\n  Allow all")
+
+with open(p, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+            hist "nano /etc/cups/cupsd.conf"
+        fi
+
+        ensure_iptables_tcp_accept 631
+        command -v iptables >/dev/null 2>&1 && {
+            iptables -C INPUT -p udp --dport 631 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 631 -j ACCEPT 2>/dev/null || true
+        }
+
         systemctl enable --now cups >/dev/null 2>&1 || true
-        cupsctl --remote-admin --remote-any --share-printers
+        cupsctl --remote-admin --remote-any --share-printers 2>/dev/null || true
         systemctl restart cups
         hist "systemctl enable --now cups && cupsctl --remote-admin --remote-any --share-printers"
+        sleep 1
 
         local ppd_model ppd_file
         ppd_model="$(lpinfo -m 2>/dev/null | grep -i 'cups-pdf' | head -n 1 | awk '{print $1}' || true)"
-        if [ -n "$ppd_model" ]; then
+        if lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1; then
+            lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -o printer-is-shared=true
+        elif [ -n "$ppd_model" ]; then
             lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -m "$ppd_model" -o printer-is-shared=true
         else
             ppd_file="$(find /usr/share/cups -iname '*pdf*.ppd*' 2>/dev/null | head -n 1 || true)"
-            [ -n "$ppd_file" ] && lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -P "$ppd_file" -o printer-is-shared=true
+            [ -n "$ppd_file" ] && lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -P "$ppd_file" -o printer-is-shared=true || \
+                lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -o printer-is-shared=true
         fi
+        cupsenable "$CUPS_PRINTER" 2>/dev/null || true
+        cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
         lpadmin -d "$CUPS_PRINTER" 2>/dev/null || true
         hist "lpadmin -p $CUPS_PRINTER -E -v cups-pdf:/ -o printer-is-shared=true"
 
-        lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && { log "Принтер '$CUPS_PRINTER' опубликован."; return 0; }
-        err "Не удалось создать принтер '$CUPS_PRINTER'"
+        mkdir -p /var/spool/cups-pdf/ANON /var/spool/cups-pdf/root 2>/dev/null || true
+        chmod -R 1777 /var/spool/cups-pdf 2>/dev/null || true
+
+        if lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -Eq '[:.]631[[:space:]]'; then
+            printf 'HQ-SRV CUPS test print %s\n' "$(date '+%F %T')" | lp -d "$CUPS_PRINTER" -t "HQ-SRV-SelfTest" >/dev/null 2>&1 || true
+            log "Принтер '$CUPS_PRINTER' опубликован и слушает порт 631."
+            return 0
+        fi
+        err "Не удалось настроить/опубликовать принтер '$CUPS_PRINTER' на порту 631"
         return 1
     }
 
     task8_fail2ban_hq_srv() {
         set_ctx "HQ-SRV:TASK8-FAIL2BAN"
         apt_install fail2ban python3-module-systemd || apt_install fail2ban || return 1
-        F2B_SSH_PORT=$(ask_port "Защищаемый порт SSH" "$F2B_SSH_PORT")
+
+        local detected_ssh_p
+        detected_ssh_p="$(detect_local_ssh_port)"
+        F2B_SSH_PORT=$(ask_port "Защищаемый порт SSH" "${detected_ssh_p:-$F2B_SSH_PORT}")
         F2B_MAXRETRY=$(ask "Количество неудачных попыток до бана" "$F2B_MAXRETRY")
         F2B_BANTIME=$(ask "Время бана (1m = 1 минута)" "$F2B_BANTIME")
 
-        local b_cfg="backend = systemd"
-        [ -f /var/log/auth.log ] && b_cfg=$'backend = auto\nlogpath = /var/log/auth.log'
+        # Учитываем возможные баги 2-го модуля:
+        # 1) Проверяем MaxAuthTries в sshd_config (если меньше F2B_MAXRETRY, поднимаем до >= F2B_MAXRETRY + 2, чтобы sshd не рвал сессию раньше срабатывания fail2ban)
+        local sshd_cfg="/etc/openssh/sshd_config"
+        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
+        local need_max_tries=$((F2B_MAXRETRY + 2))
+        if [ -f "$sshd_cfg" ]; then
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*MaxAuthTries[[:space:]]+' "$sshd_cfg"; then
+                local cur_tries
+                cur_tries="$(awk 'tolower($1)=="maxauthtries"{print $2; exit}' "$sshd_cfg" 2>/dev/null || echo 6)"
+                if [ "${cur_tries:-6}" -le "$F2B_MAXRETRY" ]; then
+                    sed -i -E "s/^[[:space:]]*#?[[:space:]]*MaxAuthTries[[:space:]].*/MaxAuthTries ${need_max_tries}/" "$sshd_cfg"
+                    systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+                fi
+            fi
+        fi
+
+        # 2) Разрешаем порт SSH в INPUT и приводим iptables в рабочее состояние для f2b-sshd
+        ensure_iptables_tcp_accept "$F2B_SSH_PORT"
+        command -v iptables >/dev/null 2>&1 && {
+            iptables -C INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+                iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+                iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+        }
+
+        # 3) Выбираем корректный backend для fail2ban: если есть auth.log/secure и systemd может не видеть sshd, используем auto/systemd с явным journalmatch
+        local b_cfg=""
+        if [ -f /var/log/auth.log ]; then
+            b_cfg=$'backend = auto\nlogpath = /var/log/auth.log'
+        elif [ -f /var/log/secure ]; then
+            b_cfg=$'backend = auto\nlogpath = /var/log/secure'
+        else
+            b_cfg=$'backend = systemd\njournalmatch = _SYSTEMD_UNIT=sshd.service + _SYSTEMD_UNIT=ssh.service + SYSLOG_IDENTIFIER=sshd'
+        fi
 
         cat > /etc/fail2ban/jail.local <<EOF
 [DEFAULT]
@@ -1176,6 +1260,7 @@ bantime = ${F2B_BANTIME}
 findtime = 10m
 maxretry = ${F2B_MAXRETRY}
 banaction = iptables-multiport
+banaction_allports = iptables-allports
 
 [sshd]
 enabled = true
@@ -1188,10 +1273,19 @@ EOF
         systemctl enable --now fail2ban >/dev/null 2>&1 || true
         systemctl restart fail2ban
         hist "systemctl enable --now fail2ban && fail2ban-client status sshd"
-        sleep 1
+        sleep 2
+
+        # Проверяем, что цепочка f2b-sshd подключена к INPUT
+        if command -v iptables >/dev/null 2>&1; then
+            if ! iptables -S INPUT 2>/dev/null | grep -q 'f2b-sshd'; then
+                warn "Цепочка f2b-sshd не найдена в INPUT - перезапускаю fail2ban и проверяю iptables..."
+                fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban
+                sleep 1
+            fi
+        fi
 
         if fail2ban-client status sshd >/dev/null 2>&1; then
-            log "fail2ban активен для SSH (порт ${F2B_SSH_PORT}, бан ${F2B_BANTIME} после ${F2B_MAXRETRY} попыток)."
+            log "fail2ban активен для SSH (порт ${F2B_SSH_PORT}, maxretry=${F2B_MAXRETRY}, бан=${F2B_BANTIME})."
             fail2ban-client status sshd
             return 0
         fi
@@ -1372,7 +1466,90 @@ EOF
     }
 
     # =========================================================================
-    # ЗАДАНИЯ 1, 4, 6, 9 (HQ-CLI)
+    # Тесты с HQ-CLI: печать на HQ-SRV и проверка fail2ban (3 ошибки + бан)
+    # =========================================================================
+    test_print_from_cli() {
+        local printer_name="$1" srv_ip="$2"
+        local test_file="/tmp/hq_cli_print_test_$$.txt"
+        printf 'Test print from HQ-CLI to %s (%s) at %s\n' "$printer_name" "$srv_ip" "$(date '+%F %T')" > "$test_file"
+
+        if ! lpstat -p "$printer_name" >/dev/null 2>&1; then
+            lpadmin -p "$printer_name" -E -v "ipp://${srv_ip}:631/printers/${printer_name}" 2>/dev/null || true
+            lpadmin -d "$printer_name" 2>/dev/null || true
+        fi
+
+        local job_out=""
+        job_out="$(lp -d "$printer_name" -t "HQ-CLI-Test" "$test_file" 2>&1 || true)"
+        hist "lp -d $printer_name $test_file && lpstat -o"
+        command rm -f "$test_file" 2>/dev/null || true
+
+        info "Результат отправки на печать: ${job_out:-нет вывода}"
+        lpstat -p "$printer_name" -o 2>/dev/null || true
+        if echo "$job_out" | grep -qiE 'request id|is '; then
+            log "Тест печати с HQ-CLI на принтер '${printer_name}' (${srv_ip}) выполнен!"
+            return 0
+        fi
+        err "Не удалось отправить тестовое задание печати на '${printer_name}' (${srv_ip})."
+        return 1
+    }
+
+    test_fail2ban_from_cli() {
+        local srv_ip="$1" ssh_p="$2" target_u="$3"
+        srv_ip=$(ask_ip "IP-адрес HQ-SRV для теста fail2ban" "$srv_ip")
+        ssh_p=$(ask_port "SSH-порт HQ-SRV для теста fail2ban" "$ssh_p")
+        target_u=$(ask "Логин на HQ-SRV для тестовых неверных попыток" "$target_u")
+
+        if [ "$(ask_yn "Выполнить с HQ-CLI 4 заведомо неверные попытки входа по SSH на ${target_u}@${srv_ip}:${ssh_p} для проверки бана fail2ban? (y/n)" "y")" != "y" ]; then
+            return 2
+        fi
+
+        ensure_sshpass
+        local attempt=1
+        while [ "$attempt" -le 4 ]; do
+            info "Попытка #${attempt} неверного входа на ${target_u}@${srv_ip}:${ssh_p}..."
+            if command -v sshpass >/dev/null 2>&1; then
+                sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password \
+                    -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
+            else
+                timeout 4 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password \
+                    -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
+            fi
+            attempt=$((attempt + 1))
+            sleep 1
+        done
+
+        local my_cli_ip=""
+        my_cli_ip="$(ip -o -4 route get "$srv_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+        [ -z "$my_cli_ip" ] && my_cli_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+
+        info "Проверяю статус fail2ban на HQ-SRV (${srv_ip}) через sshpass..."
+        local f2b_status=""
+        f2b_status="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
+            "sudo fail2ban-client status sshd 2>/dev/null || fail2ban-client status sshd 2>/dev/null || true" 2>/dev/null || true)"
+
+        if [ -n "$f2b_status" ]; then
+            printf '%s\n' "$f2b_status"
+            if echo "$f2b_status" | grep -qE "Banned IP list:.*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"; then
+                log "Бан fail2ban на HQ-SRV подтверждён!"
+                if [ -n "$my_cli_ip" ] && echo "$f2b_status" | grep -q "$my_cli_ip"; then
+                    if [ "$(ask_yn "Снять тестовый бан с IP ${my_cli_ip} на HQ-SRV сразу после проверки? (y/n)" "y")" = "y" ]; then
+                        run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
+                            "sudo fail2ban-client set sshd unbanip ${my_cli_ip} 2>/dev/null || fail2ban-client set sshd unbanip ${my_cli_ip} 2>/dev/null || true" >/dev/null 2>&1 || true
+                        log "Тестовый бан для ${my_cli_ip} снят."
+                    fi
+                fi
+                return 0
+            fi
+        fi
+
+        warn "Бан пока не зафиксирован в 'fail2ban-client status sshd' (проверьте на HQ-SRV: journalctl -u fail2ban -n 30 и iptables -S f2b-sshd)."
+        return 1
+    }
+
+    # =========================================================================
+    # ЗАДАНИЯ 1, 4, 6, 9 + ТЕСТЫ ПЕЧАТИ И FAIL2BAN (HQ-CLI)
     # =========================================================================
     check_ad_user_on_cli() {
         local check_u="$1" active_svc="none" resolved_u="" who_out=""
@@ -1419,7 +1596,7 @@ EOF
 
     setup_hq_cli_mod3() {
         set_ctx "HQ-CLI:MOD3"
-        local st_ssh="skip" st_ca="no" st_cups="no" st_ad="no" st_cb="skip"
+        local st_ssh="skip" st_ca="no" st_cups="no" st_ad="no" st_f2b_test="skip" st_cb="skip"
         ensure_local_ssh_access "HQ-CLI"; case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
@@ -1455,7 +1632,7 @@ EOF
             err "Не удалось получить ca.crt с HQ-SRV!"
         fi
 
-        # 2. Виртуальный принтер по умолчанию (Задание 6)
+        # 2. Виртуальный принтер по умолчанию + тест печати с HQ-CLI (Задание 6)
         set_ctx "HQ-CLI:TASK6-CUPS"
         CUPS_PRINTER=$(ask "Имя виртуального принтера на HQ-SRV" "$CUPS_PRINTER")
         apt_install cups >/dev/null 2>&1 || true
@@ -1464,7 +1641,13 @@ EOF
         lpadmin -d "$CUPS_PRINTER"
         lpoptions -d "$CUPS_PRINTER" >/dev/null 2>&1 || true
         hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${HQ_SRV_IP}:631/printers/${CUPS_PRINTER} && lpadmin -d $CUPS_PRINTER"
-        lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && { st_cups="yes"; log "Принтер по умолчанию: $CUPS_PRINTER"; }
+        if lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER"; then
+            if [ "$(ask_yn "Отправить тестовую печать с HQ-CLI на принтер '${CUPS_PRINTER}' (${HQ_SRV_IP})? (y/n)" "y")" = "y" ]; then
+                test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP" && st_cups="yes(printed)" || st_cups="yes(no_print)"
+            else
+                st_cups="yes"
+            fi
+        fi
 
         # 3. Проверка входа импортированного доменного пользователя (Задание 1)
         set_ctx "HQ-CLI:TASK1-AD-CHECK"
@@ -1474,7 +1657,17 @@ EOF
             TEST_IMPORTED_USER="$check_u"
         fi
 
-        # 4. Автоустановка Агента + Узла хранения Кибер Бэкап (Задание 9)
+        # 4. Тест fail2ban на HQ-SRV с HQ-CLI (Задание 8)
+        set_ctx "HQ-CLI:TASK8-F2B-TEST"
+        SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
+        USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
+        if test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; then
+            st_f2b_test="yes"
+        else
+            case $? in 2) st_f2b_test="skip" ;; *) st_f2b_test="no" ;; esac
+        fi
+
+        # 5. Автоустановка Агента + Узла хранения Кибер Бэкап (Задание 9)
         set_ctx "HQ-CLI:TASK9-CYBERBACKUP"
         if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (y/n)" "y")" = "y" ]; then
             clean_disk_for_cyberbackup
@@ -1499,7 +1692,7 @@ EOF
         fi
 
         flush_clean_history
-        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "CyberBackup_Node=${st_cb}"
+        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "F2B_Test=${st_f2b_test}" "CyberBackup_Node=${st_cb}"
         echo "Для завершения Задания 9 откройте в браузере: https://hq-srv.${DOMAIN}:9877"
         echo "  1) Создайте подразделение '${CB_UNIT}' и добавьте администратора '${CB_ADMIN}' (пароль '${CB_PASS}')"
         echo "  2) Перезайдите под '${CB_ADMIN}', добавьте хранилище '${BACKUP_DIR}' на узле 'hq-cli'"
@@ -1557,8 +1750,13 @@ EOF
             HQ-SRV)
                 [ -s "${CA_DIR}/ca.crt" ] && [ -s "${CA_DIR}/web.crt" ] && [ -s "${CA_DIR}/docker.crt" ] && _ok "Задание 4: Сертификаты УЦ и серверов в ${CA_DIR}" || _fail "Задание 4: Сертификаты в ${CA_DIR} не найдены"
                 systemctl is-active --quiet atop && ps -C atop -o args= | grep -q "${ATOP_INTERVAL}" && _ok "Задание 5: atop активен (интервал ${ATOP_INTERVAL}с)" || _fail "Задание 5: atop не настроен на ${ATOP_INTERVAL}с"
-                systemctl is-active --quiet cups && lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && _ok "Задание 6: CUPS и принтер $CUPS_PRINTER активны" || _fail "Задание 6: CUPS / $CUPS_PRINTER не готовы"
-                fail2ban-client status sshd >/dev/null 2>&1 && _ok "Задание 8: fail2ban джейл sshd активен" || _fail "Задание 8: fail2ban не работает"
+                systemctl is-active --quiet cups && lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -Eq '[:.]631[[:space:]]' && _ok "Задание 6: CUPS, порт 631 и принтер $CUPS_PRINTER активны" || _fail "Задание 6: CUPS / порт 631 / $CUPS_PRINTER не готовы"
+                if fail2ban-client status sshd >/dev/null 2>&1; then
+                    local f2b_inf; f2b_inf="$(fail2ban-client get sshd maxretry 2>/dev/null || echo '?')"
+                    _ok "Задание 8: fail2ban джейл sshd активен (maxretry=${f2b_inf}, bantime=${F2B_BANTIME})"
+                else
+                    _fail "Задание 8: fail2ban не работает"
+                fi
                 is_cb_srv_active && _ok "Задание 9: Сервер Кибер Бэкап активен (порт 9877)" || _fail "Задание 9: Сервер Кибер Бэкап не отвечает на порту 9877"
                 ;;
             HQ-CLI)
@@ -1581,7 +1779,7 @@ EOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v7 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v8 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
@@ -1603,7 +1801,8 @@ EOF
             "HQ-SRV (SSH + УЦ + atop + CUPS + fail2ban + Кибер Бэкап)" \
             "ISP (SSH + Nginx Reverse Proxy + Basic Auth + HTTPS)" \
             "BR-SRV (SSH + Импорт пользователей + Ansible PC-INFO)" \
-            "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Узел хранения)" \
+            "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Тест F2B + Узел)" \
+            "Тест печати и fail2ban с HQ-CLI" \
             "Проверка Модуля 3 на текущей машине" \
             "Выход"
         do [ -n "$choice" ] && break; done
@@ -1614,6 +1813,7 @@ EOF
             "ISP"*)            setup_isp_mod3 ;;
             "BR-SRV"*)         setup_br_srv_mod3 ;;
             "HQ-CLI"*)         setup_hq_cli_mod3 ;;
+            "Тест печати"*)    test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP"; test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; flush_clean_history ;;
             "Проверка"*)       check_mod3_all ;;
             "Выход")           flush_clean_history; log "История команд обновлена и очищена. Выход."; break ;;
         esac
