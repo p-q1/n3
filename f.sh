@@ -39,6 +39,7 @@ mod3_main() {
     local F2B_SSH_PORT="2027" F2B_MAXRETRY="3" F2B_BANTIME="1m"
     local ANSIBLE_DIR="/etc/ansible" PC_INFO_DIR="/etc/ansible/PC-INFO"
     local BACKUP_DIR="/backup" CB_UNIT="irpo" CB_ADMIN="irpoadmin" CB_PASS="P@ssw0rd"
+    local CB_VAULT_NAME="Backup" CB_PLAN_NAME="/etc_backup hq-srv" CB_BACKUP_SRC="/etc/"
     local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
     local CB_WORK_DIR="/var/tmp/cb_work"
     local CB_RAID_WORK_DIR="/raid/.cb_work"
@@ -778,7 +779,7 @@ EOF
     }
 
     # =========================================================================
-    # Кибер Бэкап: автопоиск + полностью автоматическая установка (-a) без TUI
+    # Кибер Бэкап: автоустановка (-a) + автонастройка веб-консоли через API
     # =========================================================================
     list_cb_running_units() {
         systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null \
@@ -1051,6 +1052,809 @@ EOF
     }
 
     # =========================================================================
+    # Автонастройка веб-консоли Кибер Бэкап через REST API (хранилище + план + бэкап)
+    # =========================================================================
+    configure_cyberbackup_web_console() {
+        local prev_ctx="$LOG_CTX"
+        set_ctx "${DETECTED_ROLE:-NODE}:CB-WEB-AUTO"
+
+        local srv_root_pass="" cli_root_pass=""
+        srv_root_pass=$(ask_secret "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "$SSH_PASS")
+        cli_root_pass=$(ask_secret "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "$SSH_PASS")
+
+        BACKUP_DIR=$(ask "Каталог хранилища на узле hq-cli" "$BACKUP_DIR")
+        CB_VAULT_NAME=$(ask "Имя хранилища в веб-консоли" "$CB_VAULT_NAME")
+        CB_PLAN_NAME=$(ask "Имя плана резервного копирования" "$CB_PLAN_NAME")
+        CB_BACKUP_SRC=$(ask "Каталог для резервного копирования с HQ-SRV" "$CB_BACKUP_SRC")
+
+        local srv_pw_b64 cli_pw_b64 v_path
+        srv_pw_b64="$(printf '%s' "$srv_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$srv_root_pass" | base64 | tr -d '\n')"
+        cli_pw_b64="$(printf '%s' "$cli_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$cli_root_pass" | base64 | tr -d '\n')"
+        v_path="${BACKUP_DIR%/}/"
+
+        local py_cmd="python3 -u - '${srv_pw_b64}' '${cli_pw_b64}' '${DOMAIN}' '${v_path}' '${CB_VAULT_NAME}' '${CB_PLAN_NAME}' '${CB_BACKUP_SRC}'"
+        local rc=0
+
+        if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
+            info "Настраиваю хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
+            eval "$py_cmd" <<'PYEOF'
+import base64
+import http.cookiejar
+import json
+import os
+import re
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+srv_pass = base64.b64decode(sys.argv[1]).decode("utf-8")
+cli_pass = base64.b64decode(sys.argv[2]).decode("utf-8")
+domain = sys.argv[3]
+vault_path = sys.argv[4]
+vault_name = sys.argv[5]
+plan_name = sys.argv[6]
+backup_source = sys.argv[7]
+
+base_url = "https://127.0.0.1:9877"
+hq_srv_fqdn = f"hq-srv.{domain}"
+hq_cli_fqdn = f"hq-cli.{domain}"
+
+
+class CBClient:
+    def __init__(self, url: str):
+        self.base_url = url.rstrip("/")
+        self.ctx = ssl._create_unverified_context()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self.ctx),
+            urllib.request.HTTPCookieProcessor(self.jar),
+        )
+        self.token = None
+
+    def req(self, method: str, path: str, data=None, form: bool = False, extra_headers=None):
+        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        headers = {
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        for c in self.jar:
+            if "XSRF" in c.name.upper() or "CSRF" in c.name.upper():
+                headers["X-XSRF-TOKEN"] = urllib.parse.unquote(c.value)
+        if extra_headers:
+            headers.update(extra_headers)
+
+        body = None
+        if data is not None:
+            if form:
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                body = urllib.parse.urlencode(data).encode("utf-8")
+            else:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(data).encode("utf-8")
+
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=20) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    return resp.status, {}
+                try:
+                    return resp.status, json.loads(raw)
+                except json.JSONDecodeError:
+                    return resp.status, {"raw": raw}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"error": raw}
+        except Exception as e:
+            return 0, {"error": str(e)}
+
+    def login(self, username: str, password: str) -> bool:
+        st, res = self.req(
+            "POST",
+            "/api/account_server/v2/idp/token",
+            data={"grant_type": "password", "username": username, "password": password},
+            form=True,
+        )
+        if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
+            self.token = res["access_token"]
+            return True
+
+        st, res = self.req(
+            "POST",
+            "/api/account_server/v1/login",
+            data={"username": username, "password": password},
+            form=False,
+        )
+        if st in (200, 201, 204):
+            if isinstance(res, dict) and res.get("access_token"):
+                self.token = res["access_token"]
+            return True
+
+        basic = base64.b64encode(f"{username}:{password}".encode()).decode()
+        st, _ = self.req(
+            "GET",
+            "/api/account_server/v2/users/me",
+            extra_headers={"Authorization": f"Basic {basic}"},
+        )
+        if st == 200:
+            self.token = None
+            self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
+            return True
+        return False
+
+
+def extract_items(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks"):
+            if isinstance(payload.get(k), list):
+                return payload[k]
+    return []
+
+
+def run_cmd(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return p.returncode, p.stdout
+
+
+cb = CBClient(base_url)
+if not cb.login("root", srv_pass):
+    print("[ERR] Не удалось авторизоваться в https://127.0.0.1:9877 под root.", flush=True)
+    sys.exit(1)
+print("[ OK ] Авторизация в консоли Кибер Бэкап выполнена.", flush=True)
+
+sn_id = None
+sn_addr = hq_cli_fqdn
+for attempt in range(1, 8):
+    for ep in (
+        "/api/vault_manager/v1/storage_nodes",
+        "/api/vault_manager/v2/storage_nodes",
+        "/api/resource_management/v4/resources?type=storage_node",
+        "/api/resource_management/v1/resources",
+    ):
+        st, res = cb.req("GET", ep)
+        if st == 200:
+            for item in extract_items(res):
+                blob = json.dumps(item, ensure_ascii=False).lower()
+                if "hq-cli" in blob:
+                    sn_id = item.get("id") or item.get("uuid") or item.get("node_id")
+                    sn_addr = item.get("address") or item.get("hostname") or item.get("name") or hq_cli_fqdn
+                    if sn_id:
+                        break
+        if sn_id:
+            break
+    if sn_id:
+        break
+    if attempt < 7:
+        time.sleep(2)
+
+print(f"[INFO] Узел хранения: {sn_addr} (id={sn_id or 'по имени'})", flush=True)
+
+vault_id = None
+for v_ep in ("/api/vault_manager/v1/vaults", "/api/vault_manager/v2/vaults"):
+    st, res = cb.req("GET", v_ep)
+    if st == 200:
+        for v in extract_items(res):
+            if v.get("name") == vault_name:
+                vault_id = v.get("id") or v.get("uuid")
+                break
+    if vault_id:
+        break
+
+if vault_id:
+    print(f"[ OK ] Хранилище '{vault_name}' уже существует (id={vault_id}).", flush=True)
+else:
+    vault_payloads = [
+        (
+            "/api/vault_manager/v1/vaults",
+            {
+                "name": vault_name,
+                "type": "storage_node",
+                "storage_node_id": sn_id,
+                "address": sn_addr,
+                "path": vault_path,
+                "credentials": {"username": "root", "password": cli_pass},
+                "deduplication": False,
+            },
+        ),
+        (
+            "/api/vault_manager/v1/vaults",
+            {
+                "name": vault_name,
+                "location": {
+                    "type": "storage_node",
+                    "storage_node_id": sn_id,
+                    "address": sn_addr,
+                    "path": vault_path,
+                    "credentials": {"username": "root", "password": cli_pass},
+                },
+                "deduplication": False,
+            },
+        ),
+        (
+            "/api/vault_manager/v2/vaults",
+            {
+                "name": vault_name,
+                "type": "storage_node",
+                "url": f"bsp://{sn_addr}/{vault_name}",
+                "path": vault_path,
+                "storage_node_id": sn_id,
+                "credentials": {"username": "root", "password": cli_pass},
+            },
+        ),
+    ]
+    last_err = None
+    for ep, payload in vault_payloads:
+        clean_payload = {k: v for k, v in payload.items() if v is not None}
+        st, res = cb.req("POST", ep, data=clean_payload)
+        if st in (200, 201, 202):
+            vault_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
+            if not vault_id:
+                _, vlist = cb.req("GET", ep)
+                for v in extract_items(vlist):
+                    if v.get("name") == vault_name:
+                        vault_id = v.get("id") or v.get("uuid")
+            if vault_id:
+                break
+        last_err = (st, res)
+
+    if not vault_id:
+        print(f"[ERR] Не удалось создать хранилище '{vault_name}': {last_err}", flush=True)
+        sys.exit(1)
+    print(f"[ OK ] Хранилище '{vault_name}' ({vault_path} на {sn_addr}) создано (id={vault_id}).", flush=True)
+
+srv_res_id = None
+for r_ep in (
+    "/api/resource_management/v4/resources",
+    "/api/resource_management/v1/resources",
+):
+    st, res = cb.req("GET", r_ep)
+    if st == 200:
+        for item in extract_items(res):
+            blob = json.dumps(item, ensure_ascii=False).lower()
+            if "hq-srv" in blob and "storage_node" not in str(item.get("type", "")).lower():
+                srv_res_id = item.get("id") or item.get("resource_id")
+                if srv_res_id:
+                    break
+    if srv_res_id:
+        break
+
+if not srv_res_id:
+    print("[ERR] Машина с агентом hq-srv не найдена в списке устройств.", flush=True)
+    sys.exit(1)
+print(f"[INFO] Целевая машина: {hq_srv_fqdn} (resource_id={srv_res_id})", flush=True)
+
+plan_id = None
+for p_ep in ("/api/policy_management/v4/policies", "/api/policy_management/v2/policies"):
+    st, res = cb.req("GET", p_ep)
+    if st == 200:
+        for p in extract_items(res):
+            if p.get("name") == plan_name:
+                plan_id = p.get("id") or p.get("uuid")
+                break
+    if plan_id:
+        break
+
+if plan_id:
+    print(f"[ OK ] План защиты '{plan_name}' уже существует (id={plan_id}).", flush=True)
+else:
+    plan_v4 = {
+        "name": plan_name,
+        "enabled": True,
+        "context": {"items": [srv_res_id]},
+        "policy": [
+            {
+                "type": "backup",
+                "enabled": True,
+                "source": {
+                    "type": "files",
+                    "include": [backup_source],
+                },
+                "target": {
+                    "vault_id": vault_id,
+                    "url": f"bsp://{sn_addr}/{vault_name}",
+                    "credentials": {"username": "root", "password": cli_pass},
+                },
+                "schedule": {
+                    "type": "weekly_full_daily_incremental",
+                    "days": ["mon", "tue", "wed", "thu", "fri"],
+                    "time": "23:00:00",
+                },
+                "retention": {
+                    "rules": [
+                        {"type": "weekly", "max_age": {"value": 4, "unit": "weeks"}},
+                        {"type": "daily", "max_age": {"value": 7, "unit": "days"}},
+                    ]
+                },
+            }
+        ],
+    }
+    plan_v2 = {
+        "name": plan_name,
+        "type": "protection",
+        "enabled": True,
+        "subject": {"resources": [srv_res_id]},
+        "backup": {
+            "enabled": True,
+            "source": {"type": "files", "items": [backup_source]},
+            "destination": {
+                "vault_id": vault_id,
+                "location": f"bsp://{sn_addr}/{vault_name}",
+                "credentials": {"username": "root", "password": cli_pass},
+            },
+        },
+    }
+    last_err = None
+    for ep, payload in (
+        ("/api/policy_management/v4/policies", plan_v4),
+        ("/api/policy_management/v2/policies", plan_v2),
+    ):
+        st, res = cb.req("POST", ep, data=payload)
+        if st in (200, 201, 202):
+            plan_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
+            if not plan_id:
+                _, plist = cb.req("GET", ep)
+                for p in extract_items(plist):
+                    if p.get("name") == plan_name:
+                        plan_id = p.get("id") or p.get("uuid")
+            if plan_id:
+                break
+        last_err = (st, res)
+
+    if not plan_id:
+        print(f"[ERR] Не удалось создать план '{plan_name}': {last_err}", flush=True)
+        sys.exit(1)
+    print(f"[ OK ] План защиты '{plan_name}' создан (id={plan_id}).", flush=True)
+
+print(f"[INFO] Запускаю резервное копирование по плану '{plan_name}'...", flush=True)
+started = False
+for run_ep in (
+    f"/api/policy_management/v4/policies/{plan_id}/run",
+    f"/api/policy_management/v2/policies/{plan_id}/run",
+):
+    st, _ = cb.req("POST", run_ep, data={})
+    if st in (200, 201, 202, 204):
+        started = True
+        break
+    st, _ = cb.req("PUT", run_ep, data={})
+    if st in (200, 201, 202, 204):
+        started = True
+        break
+
+if not started and os.path.exists("/usr/sbin/acrocmd"):
+    rc, out = run_cmd(["/usr/sbin/acrocmd", "list", "plans", "--output=raw"])
+    for line in out.splitlines():
+        if plan_name in line:
+            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", line)
+            if m:
+                run_cmd(["/usr/sbin/acrocmd", "run", "plan", f"--id={m.group(1)}"])
+                started = True
+                break
+
+if not started:
+    print("[WARN] Автозапуск плана через API не подтвержден - запустите план кнопкой в веб-консоли.", flush=True)
+    sys.exit(0)
+
+for sec in range(1, 31):
+    time.sleep(2)
+    st, res = cb.req("GET", f"/api/vault_manager/v1/vaults/{vault_id}/archives")
+    if st == 200 and extract_items(res):
+        print(f"[ OK ] Резервная копия создана и отображается в хранилище '{vault_name}'!", flush=True)
+        sys.exit(0)
+    if sec % 5 == 0:
+        print(f"  ... ожидание завершения копирования {backup_source} ({sec * 2} сек)", flush=True)
+
+print("[INFO] Задача копирования отправлена в очередь (проверьте каталог хранилища).", flush=True)
+PYEOF
+            rc=$?
+        else
+            HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
+            SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
+            USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
+            info "Передаю конфигурацию веб-консоли на HQ-SRV (${HQ_SRV_IP}) через sshpass..."
+            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
+                "sudo ${py_cmd}" <<'PYEOF'
+import base64
+import http.cookiejar
+import json
+import os
+import re
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+srv_pass = base64.b64decode(sys.argv[1]).decode("utf-8")
+cli_pass = base64.b64decode(sys.argv[2]).decode("utf-8")
+domain = sys.argv[3]
+vault_path = sys.argv[4]
+vault_name = sys.argv[5]
+plan_name = sys.argv[6]
+backup_source = sys.argv[7]
+
+base_url = "https://127.0.0.1:9877"
+hq_srv_fqdn = f"hq-srv.{domain}"
+hq_cli_fqdn = f"hq-cli.{domain}"
+
+
+class CBClient:
+    def __init__(self, url: str):
+        self.base_url = url.rstrip("/")
+        self.ctx = ssl._create_unverified_context()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self.ctx),
+            urllib.request.HTTPCookieProcessor(self.jar),
+        )
+        self.token = None
+
+    def req(self, method: str, path: str, data=None, form: bool = False, extra_headers=None):
+        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        headers = {
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        for c in self.jar:
+            if "XSRF" in c.name.upper() or "CSRF" in c.name.upper():
+                headers["X-XSRF-TOKEN"] = urllib.parse.unquote(c.value)
+        if extra_headers:
+            headers.update(extra_headers)
+
+        body = None
+        if data is not None:
+            if form:
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                body = urllib.parse.urlencode(data).encode("utf-8")
+            else:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(data).encode("utf-8")
+
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=20) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    return resp.status, {}
+                try:
+                    return resp.status, json.loads(raw)
+                except json.JSONDecodeError:
+                    return resp.status, {"raw": raw}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, {"error": raw}
+        except Exception as e:
+            return 0, {"error": str(e)}
+
+    def login(self, username: str, password: str) -> bool:
+        st, res = self.req(
+            "POST",
+            "/api/account_server/v2/idp/token",
+            data={"grant_type": "password", "username": username, "password": password},
+            form=True,
+        )
+        if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
+            self.token = res["access_token"]
+            return True
+
+        st, res = self.req(
+            "POST",
+            "/api/account_server/v1/login",
+            data={"username": username, "password": password},
+            form=False,
+        )
+        if st in (200, 201, 204):
+            if isinstance(res, dict) and res.get("access_token"):
+                self.token = res["access_token"]
+            return True
+
+        basic = base64.b64encode(f"{username}:{password}".encode()).decode()
+        st, _ = self.req(
+            "GET",
+            "/api/account_server/v2/users/me",
+            extra_headers={"Authorization": f"Basic {basic}"},
+        )
+        if st == 200:
+            self.token = None
+            self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
+            return True
+        return False
+
+
+def extract_items(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks"):
+            if isinstance(payload.get(k), list):
+                return payload[k]
+    return []
+
+
+def run_cmd(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return p.returncode, p.stdout
+
+
+cb = CBClient(base_url)
+if not cb.login("root", srv_pass):
+    print("[ERR] Не удалось авторизоваться в https://127.0.0.1:9877 под root.", flush=True)
+    sys.exit(1)
+print("[ OK ] Авторизация в консоли Кибер Бэкап выполнена.", flush=True)
+
+sn_id = None
+sn_addr = hq_cli_fqdn
+for attempt in range(1, 8):
+    for ep in (
+        "/api/vault_manager/v1/storage_nodes",
+        "/api/vault_manager/v2/storage_nodes",
+        "/api/resource_management/v4/resources?type=storage_node",
+        "/api/resource_management/v1/resources",
+    ):
+        st, res = cb.req("GET", ep)
+        if st == 200:
+            for item in extract_items(res):
+                blob = json.dumps(item, ensure_ascii=False).lower()
+                if "hq-cli" in blob:
+                    sn_id = item.get("id") or item.get("uuid") or item.get("node_id")
+                    sn_addr = item.get("address") or item.get("hostname") or item.get("name") or hq_cli_fqdn
+                    if sn_id:
+                        break
+        if sn_id:
+            break
+    if sn_id:
+        break
+    if attempt < 7:
+        time.sleep(2)
+
+print(f"[INFO] Узел хранения: {sn_addr} (id={sn_id or 'по имени'})", flush=True)
+
+vault_id = None
+for v_ep in ("/api/vault_manager/v1/vaults", "/api/vault_manager/v2/vaults"):
+    st, res = cb.req("GET", v_ep)
+    if st == 200:
+        for v in extract_items(res):
+            if v.get("name") == vault_name:
+                vault_id = v.get("id") or v.get("uuid")
+                break
+    if vault_id:
+        break
+
+if vault_id:
+    print(f"[ OK ] Хранилище '{vault_name}' уже существует (id={vault_id}).", flush=True)
+else:
+    vault_payloads = [
+        (
+            "/api/vault_manager/v1/vaults",
+            {
+                "name": vault_name,
+                "type": "storage_node",
+                "storage_node_id": sn_id,
+                "address": sn_addr,
+                "path": vault_path,
+                "credentials": {"username": "root", "password": cli_pass},
+                "deduplication": False,
+            },
+        ),
+        (
+            "/api/vault_manager/v1/vaults",
+            {
+                "name": vault_name,
+                "location": {
+                    "type": "storage_node",
+                    "storage_node_id": sn_id,
+                    "address": sn_addr,
+                    "path": vault_path,
+                    "credentials": {"username": "root", "password": cli_pass},
+                },
+                "deduplication": False,
+            },
+        ),
+        (
+            "/api/vault_manager/v2/vaults",
+            {
+                "name": vault_name,
+                "type": "storage_node",
+                "url": f"bsp://{sn_addr}/{vault_name}",
+                "path": vault_path,
+                "storage_node_id": sn_id,
+                "credentials": {"username": "root", "password": cli_pass},
+            },
+        ),
+    ]
+    last_err = None
+    for ep, payload in vault_payloads:
+        clean_payload = {k: v for k, v in payload.items() if v is not None}
+        st, res = cb.req("POST", ep, data=clean_payload)
+        if st in (200, 201, 202):
+            vault_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
+            if not vault_id:
+                _, vlist = cb.req("GET", ep)
+                for v in extract_items(vlist):
+                    if v.get("name") == vault_name:
+                        vault_id = v.get("id") or v.get("uuid")
+            if vault_id:
+                break
+        last_err = (st, res)
+
+    if not vault_id:
+        print(f"[ERR] Не удалось создать хранилище '{vault_name}': {last_err}", flush=True)
+        sys.exit(1)
+    print(f"[ OK ] Хранилище '{vault_name}' ({vault_path} на {sn_addr}) создано (id={vault_id}).", flush=True)
+
+srv_res_id = None
+for r_ep in (
+    "/api/resource_management/v4/resources",
+    "/api/resource_management/v1/resources",
+):
+    st, res = cb.req("GET", r_ep)
+    if st == 200:
+        for item in extract_items(res):
+            blob = json.dumps(item, ensure_ascii=False).lower()
+            if "hq-srv" in blob and "storage_node" not in str(item.get("type", "")).lower():
+                srv_res_id = item.get("id") or item.get("resource_id")
+                if srv_res_id:
+                    break
+    if srv_res_id:
+        break
+
+if not srv_res_id:
+    print("[ERR] Машина с агентом hq-srv не найдена в списке устройств.", flush=True)
+    sys.exit(1)
+print(f"[INFO] Целевая машина: {hq_srv_fqdn} (resource_id={srv_res_id})", flush=True)
+
+plan_id = None
+for p_ep in ("/api/policy_management/v4/policies", "/api/policy_management/v2/policies"):
+    st, res = cb.req("GET", p_ep)
+    if st == 200:
+        for p in extract_items(res):
+            if p.get("name") == plan_name:
+                plan_id = p.get("id") or p.get("uuid")
+                break
+    if plan_id:
+        break
+
+if plan_id:
+    print(f"[ OK ] План защиты '{plan_name}' уже существует (id={plan_id}).", flush=True)
+else:
+    plan_v4 = {
+        "name": plan_name,
+        "enabled": True,
+        "context": {"items": [srv_res_id]},
+        "policy": [
+            {
+                "type": "backup",
+                "enabled": True,
+                "source": {
+                    "type": "files",
+                    "include": [backup_source],
+                },
+                "target": {
+                    "vault_id": vault_id,
+                    "url": f"bsp://{sn_addr}/{vault_name}",
+                    "credentials": {"username": "root", "password": cli_pass},
+                },
+                "schedule": {
+                    "type": "weekly_full_daily_incremental",
+                    "days": ["mon", "tue", "wed", "thu", "fri"],
+                    "time": "23:00:00",
+                },
+                "retention": {
+                    "rules": [
+                        {"type": "weekly", "max_age": {"value": 4, "unit": "weeks"}},
+                        {"type": "daily", "max_age": {"value": 7, "unit": "days"}},
+                    ]
+                },
+            }
+        ],
+    }
+    plan_v2 = {
+        "name": plan_name,
+        "type": "protection",
+        "enabled": True,
+        "subject": {"resources": [srv_res_id]},
+        "backup": {
+            "enabled": True,
+            "source": {"type": "files", "items": [backup_source]},
+            "destination": {
+                "vault_id": vault_id,
+                "location": f"bsp://{sn_addr}/{vault_name}",
+                "credentials": {"username": "root", "password": cli_pass},
+            },
+        },
+    }
+    last_err = None
+    for ep, payload in (
+        ("/api/policy_management/v4/policies", plan_v4),
+        ("/api/policy_management/v2/policies", plan_v2),
+    ):
+        st, res = cb.req("POST", ep, data=payload)
+        if st in (200, 201, 202):
+            plan_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
+            if not plan_id:
+                _, plist = cb.req("GET", ep)
+                for p in extract_items(plist):
+                    if p.get("name") == plan_name:
+                        plan_id = p.get("id") or p.get("uuid")
+            if plan_id:
+                break
+        last_err = (st, res)
+
+    if not plan_id:
+        print(f"[ERR] Не удалось создать план '{plan_name}': {last_err}", flush=True)
+        sys.exit(1)
+    print(f"[ OK ] План защиты '{plan_name}' создан (id={plan_id}).", flush=True)
+
+print(f"[INFO] Запускаю резервное копирование по плану '{plan_name}'...", flush=True)
+started = False
+for run_ep in (
+    f"/api/policy_management/v4/policies/{plan_id}/run",
+    f"/api/policy_management/v2/policies/{plan_id}/run",
+):
+    st, _ = cb.req("POST", run_ep, data={})
+    if st in (200, 201, 202, 204):
+        started = True
+        break
+    st, _ = cb.req("PUT", run_ep, data={})
+    if st in (200, 201, 202, 204):
+        started = True
+        break
+
+if not started and os.path.exists("/usr/sbin/acrocmd"):
+    rc, out = run_cmd(["/usr/sbin/acrocmd", "list", "plans", "--output=raw"])
+    for line in out.splitlines():
+        if plan_name in line:
+            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", line)
+            if m:
+                run_cmd(["/usr/sbin/acrocmd", "run", "plan", f"--id={m.group(1)}"])
+                started = True
+                break
+
+if not started:
+    print("[WARN] Автозапуск плана через API не подтвержден - запустите план кнопкой в веб-консоли.", flush=True)
+    sys.exit(0)
+
+for sec in range(1, 31):
+    time.sleep(2)
+    st, res = cb.req("GET", f"/api/vault_manager/v1/vaults/{vault_id}/archives")
+    if st == 200 and extract_items(res):
+        print(f"[ OK ] Резервная копия создана и отображается в хранилище '{vault_name}'!", flush=True)
+        sys.exit(0)
+    if sec % 5 == 0:
+        print(f"  ... ожидание завершения копирования {backup_source} ({sec * 2} сек)", flush=True)
+
+print("[INFO] Задача копирования отправлена в очередь (проверьте каталог хранилища).", flush=True)
+PYEOF
+            rc=$?
+            if [ "$rc" -eq 0 ] && [ -d "$BACKUP_DIR" ]; then
+                sleep 2
+                info "Содержимое ${BACKUP_DIR} на HQ-CLI:"
+                ls -lh "$BACKUP_DIR" 2>/dev/null || true
+            fi
+        fi
+
+        set_ctx "$prev_ctx"
+        return "$rc"
+    }
+
+    # =========================================================================
     # ЗАДАНИЯ 4, 5, 6, 8, 9 (HQ-SRV)
     # =========================================================================
     task4_ca_hq_srv() {
@@ -1220,8 +2024,6 @@ PYEOF
         F2B_MAXRETRY=$(ask "Количество неудачных попыток до бана" "$F2B_MAXRETRY")
         F2B_BANTIME=$(ask "Время бана (1m = 1 минута)" "$F2B_BANTIME")
 
-        # Учитываем возможные баги 2-го модуля:
-        # 1) Проверяем MaxAuthTries в sshd_config (если меньше F2B_MAXRETRY, поднимаем до >= F2B_MAXRETRY + 2, чтобы sshd не рвал сессию раньше срабатывания fail2ban)
         local sshd_cfg="/etc/openssh/sshd_config"
         [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
         local need_max_tries=$((F2B_MAXRETRY + 2))
@@ -1236,7 +2038,6 @@ PYEOF
             fi
         fi
 
-        # 2) Разрешаем порт SSH в INPUT и приводим iptables в рабочее состояние для f2b-sshd
         ensure_iptables_tcp_accept "$F2B_SSH_PORT"
         command -v iptables >/dev/null 2>&1 && {
             iptables -C INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
@@ -1244,7 +2045,6 @@ PYEOF
                 iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
         }
 
-        # 3) Выбираем корректный backend для fail2ban: если есть auth.log/secure и systemd может не видеть sshd, используем auto/systemd с явным journalmatch
         local b_cfg=""
         if [ -f /var/log/auth.log ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/auth.log'
@@ -1275,7 +2075,6 @@ EOF
         hist "systemctl enable --now fail2ban && fail2ban-client status sshd"
         sleep 2
 
-        # Проверяем, что цепочка f2b-sshd подключена к INPUT
         if command -v iptables >/dev/null 2>&1; then
             if ! iptables -S INPUT 2>/dev/null | grep -q 'f2b-sshd'; then
                 warn "Цепочка f2b-sshd не найдена в INPUT - перезапускаю fail2ban и проверяю iptables..."
@@ -1310,23 +2109,33 @@ EOF
         iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || \
             iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || true
 
+        local srv_ok=0
         if is_cb_srv_active; then
             log "Сервер управления Кибер Бэкап уже запущен (порт 9877)."
-            return 0
-        fi
-
-        local inst; inst="$(acquire_cyberbackup_installer "HQ-SRV" || true)"
-        if [ -n "$inst" ] && [ -f "$inst" ]; then
-            if run_cyberbackup_auto "HQ-SRV" "$inst"; then
-                if [ -d "$CB_WORK_DIR" ] || [ -d "$CB_RAID_WORK_DIR" ]; then
-                    if [ "$(ask_yn "Удалить временный установщик сейчас (выберите n, если HQ-CLI заберет его по сети)? (y/n)" "n")" = "y" ]; then
-                        command rm -rf "$CB_WORK_DIR" "$CB_RAID_WORK_DIR" 2>/dev/null || true
+            srv_ok=1
+        else
+            local inst; inst="$(acquire_cyberbackup_installer "HQ-SRV" || true)"
+            if [ -n "$inst" ] && [ -f "$inst" ]; then
+                if run_cyberbackup_auto "HQ-SRV" "$inst"; then
+                    srv_ok=1
+                    if [ -d "$CB_WORK_DIR" ] || [ -d "$CB_RAID_WORK_DIR" ]; then
+                        if [ "$(ask_yn "Удалить временный установщик сейчас (выберите n, если HQ-CLI заберет его по сети)? (y/n)" "n")" = "y" ]; then
+                            command rm -rf "$CB_WORK_DIR" "$CB_RAID_WORK_DIR" 2>/dev/null || true
+                        fi
                     fi
                 fi
-                return 0
+            else
+                warn "Установка Кибер Бэкапа пропущена."
             fi
-        else
-            warn "Установка Кибер Бэкапа пропущена."
+        fi
+
+        if [ "$srv_ok" -eq 1 ]; then
+            if [ "$(ask_yn "Узел хранения HQ-CLI уже установлен и зарегистрирован (настроить хранилище и план сейчас)? (y/n)" "n")" = "y" ]; then
+                configure_cyberbackup_web_console || true
+            else
+                info "После установки агента и узла хранения на HQ-CLI настройка хранилища и плана выполнится автоматически."
+            fi
+            return 0
         fi
         return 1
     }
@@ -1596,7 +2405,7 @@ EOF
 
     setup_hq_cli_mod3() {
         set_ctx "HQ-CLI:MOD3"
-        local st_ssh="skip" st_ca="no" st_cups="no" st_ad="no" st_f2b_test="skip" st_cb="skip"
+        local st_ssh="skip" st_ca="no" st_cups="no" st_ad="no" st_f2b_test="skip" st_cb="skip" st_cb_web="skip"
         ensure_local_ssh_access "HQ-CLI"; case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
 
         HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
@@ -1667,7 +2476,7 @@ EOF
             case $? in 2) st_f2b_test="skip" ;; *) st_f2b_test="no" ;; esac
         fi
 
-        # 5. Автоустановка Агента + Узла хранения Кибер Бэкап (Задание 9)
+        # 5. Автоустановка Агента + Узла хранения + автонастройка веб-панели Кибер Бэкап (Задание 9)
         set_ctx "HQ-CLI:TASK9-CYBERBACKUP"
         if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (y/n)" "y")" = "y" ]; then
             clean_disk_for_cyberbackup
@@ -1689,14 +2498,18 @@ EOF
                     st_cb="no"
                 fi
             fi
+
+            if [ "$st_cb" = "yes" ]; then
+                if [ "$(ask_yn "Автоматически настроить веб-консоль Кибер Бэкап (хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и первый бэкап /etc/)? (y/n)" "y")" = "y" ]; then
+                    configure_cyberbackup_web_console && st_cb_web="yes" || st_cb_web="no"
+                fi
+            fi
         fi
 
         flush_clean_history
-        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "F2B_Test=${st_f2b_test}" "CyberBackup_Node=${st_cb}"
-        echo "Для завершения Задания 9 откройте в браузере: https://hq-srv.${DOMAIN}:9877"
-        echo "  1) Создайте подразделение '${CB_UNIT}' и добавьте администратора '${CB_ADMIN}' (пароль '${CB_PASS}')"
-        echo "  2) Перезайдите под '${CB_ADMIN}', добавьте хранилище '${BACKUP_DIR}' на узле 'hq-cli'"
-        echo "  3) Создайте и запустите план резервного копирования '/etc' для машины 'hq-srv'"
+        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "F2B_Test=${st_f2b_test}" "CB_Node=${st_cb}" "CB_Web_Backup=${st_cb_web}"
+        echo "Для демонстрации Задания 9 откройте в браузере: https://hq-srv.${DOMAIN}:9877 (или http://${HQ_SRV_IP}:9877)"
+        echo "  Вход: root / <пароль root HQ-SRV> -> Хранилища резервных копий -> '${CB_VAULT_NAME}' -> архив 'hq-srv.${DOMAIN} - ${CB_PLAN_NAME}'"
     }
 
     # =========================================================================
@@ -1765,7 +2578,11 @@ EOF
                 lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && _ok "Задание 6: Принтер по умолчанию $CUPS_PRINTER" || _fail "Задание 6: Принтер по умолчанию не задан"
                 if is_cb_cli_active && [ -d "$BACKUP_DIR" ]; then
                     local ru; ru="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
-                    _ok "Задание 9: Узел хранения Кибер Бэкап и $BACKUP_DIR готовы (${ru:-порты/процессы OK})"
+                    if [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null || true)" ]; then
+                        _ok "Задание 9: Узел хранения Кибер Бэкап активен и в ${BACKUP_DIR} есть архив (${ru:-OK})"
+                    else
+                        _ok "Задание 9: Узел хранения Кибер Бэкап и ${BACKUP_DIR} готовы (${ru:-OK}), архив пока не создан"
+                    fi
                 else
                     _fail "Задание 9: Узел хранения Кибер Бэкап не активен"
                 fi
@@ -1779,7 +2596,7 @@ EOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v8 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v9 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
@@ -1802,6 +2619,7 @@ EOF
             "ISP (SSH + Nginx Reverse Proxy + Basic Auth + HTTPS)" \
             "BR-SRV (SSH + Импорт пользователей + Ansible PC-INFO)" \
             "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Тест F2B + Узел)" \
+            "Автонастройка хранилища и плана Кибер Бэкап (Задание 9)" \
             "Тест печати и fail2ban с HQ-CLI" \
             "Проверка Модуля 3 на текущей машине" \
             "Выход"
@@ -1813,6 +2631,7 @@ EOF
             "ISP"*)            setup_isp_mod3 ;;
             "BR-SRV"*)         setup_br_srv_mod3 ;;
             "HQ-CLI"*)         setup_hq_cli_mod3 ;;
+            "Автонастройка хранилища"*) configure_cyberbackup_web_console; flush_clean_history ;;
             "Тест печати"*)    test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP"; test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; flush_clean_history ;;
             "Проверка"*)       check_mod3_all ;;
             "Выход")           flush_clean_history; log "История команд обновлена и очищена. Выход."; break ;;
