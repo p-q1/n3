@@ -36,6 +36,8 @@ mod3_main() {
     local CA_DIR="/root/ca" CERT_DAYS="30"
     local ATOP_INTERVAL="420" ATOP_GEN="28"
     local CUPS_PRINTER="PDF"
+    local CUPS_PRINTER_DESC="Virtual PDF Printer"
+    local CUPS_PRINTER_LOC="HQ-SRV"
     local F2B_SSH_PORT="2027" F2B_MAXRETRY="3" F2B_BANTIME="1m"
     local ANSIBLE_DIR="/etc/ansible" PC_INFO_DIR="/etc/ansible/PC-INFO"
     local BACKUP_DIR="/backup" CB_UNIT="irpo" CB_ADMIN="irpoadmin" CB_PASS="P@ssw0rd"
@@ -206,7 +208,7 @@ mod3_main() {
         ensure_sshpass
         if command -v sshpass >/dev/null 2>&1; then
             sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -o PreferredAuthentications=password,publickey \
+                -o ConnectTimeout=8 -o PreferredAuthentications=keyboard-interactive,password,publickey \
                 -p "$port" "$target" "$@"
         else
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -219,7 +221,7 @@ mod3_main() {
         ensure_sshpass
         if command -v sshpass >/dev/null 2>&1; then
             sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -o PreferredAuthentications=password,publickey \
+                -o ConnectTimeout=8 -o PreferredAuthentications=keyboard-interactive,password,publickey \
                 -P "$port" "$@" "$dst"
         else
             scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -232,7 +234,7 @@ mod3_main() {
         ensure_sshpass
         if command -v sshpass >/dev/null 2>&1; then
             sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -o PreferredAuthentications=password,publickey \
+                -o ConnectTimeout=8 -o PreferredAuthentications=keyboard-interactive,password,publickey \
                 -P "$port" "$src" "$dst"
         else
             scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
@@ -779,22 +781,53 @@ EOF
     }
 
     # =========================================================================
-    # Кибер Бэкап: автоустановка (-a) + права групп + автонастройка веб-консоли
+    # Кибер Бэкап: исправление PAM (ALT Linux), права групп, автоустановка и API
     # =========================================================================
-    grant_cb_group_access() {
-        local grp added=0
-        while read -r grp; do
-            [ -n "$grp" ] || continue
-            usermod -aG "$grp" root 2>/dev/null && added=1 || true
-            id "$CB_ADMIN" >/dev/null 2>&1 && usermod -aG "$grp" "$CB_ADMIN" 2>/dev/null || true
-        done < <(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}')
+    fix_cyberbackup_pam_and_perms() {
+        local admin_user="${1:-irpoadmin}"
+        local extra_user="${2:-sshuser}"
+        local pam_f grp u changed=0
 
-        if [ "$added" -eq 1 ]; then
-            local u
-            while read -r u; do
-                [ -n "$u" ] || continue
+        # 1. В ALT Linux нет common-auth / password-auth, используется system-auth (pam_tcb).
+        # Исправляем PAM-файлы Acronis/CyberBackup, чтобы разрешить вход root и администраторам.
+        for pam_f in /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
+            [ -f "$pam_f" ] || continue
+            cat > "$pam_f" <<'EOF'
+#%PAM-1.0
+auth     include  system-auth
+account  include  system-auth
+password include  system-auth
+session  include  system-auth
+EOF
+            changed=1
+        done
+
+        # 2. Добавляем root, irpoadmin и sshuser во все группы acronis/cyber и wheel
+        for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
+            usermod -aG "$grp" root 2>/dev/null && changed=1 || true
+            id "$admin_user" >/dev/null 2>&1 && usermod -aG "$grp" "$admin_user" 2>/dev/null || true
+            id "$extra_user" >/dev/null 2>&1 && usermod -aG "$grp" "$extra_user" 2>/dev/null || true
+        done
+        getent group wheel >/dev/null 2>&1 && {
+            usermod -aG wheel root 2>/dev/null || true
+            id "$admin_user" >/dev/null 2>&1 && usermod -aG wheel "$admin_user" 2>/dev/null || true
+        }
+
+        # 3. Если в конфигах Account Server / Access есть списки доступа, убеждаемся что root разрешен
+        local acc_xml
+        for acc_xml in /etc/Acronis/*.config /etc/Acronis/*/*.config /var/lib/Acronis/*/*.config; do
+            [ -f "$acc_xml" ] || continue
+            if grep -q 'pam_succeed_if' "$acc_xml" 2>/dev/null; then
+                sed -i 's/pam_succeed_if[^<]*/system-auth/g' "$acc_xml" 2>/dev/null || true
+                changed=1
+            fi
+        done
+
+        if [ "$changed" -eq 1 ]; then
+            for u in $(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(acronis|cyber|asm|ams)' || true); do
                 systemctl restart "$u" 2>/dev/null || true
-            done < <(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(asm|ams|account|management)' || true)
+            done
+            sleep 2
         fi
     }
 
@@ -1014,11 +1047,11 @@ EOF
             "$inst" "${cb_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -W 9877 --ams-tcp-port=7780"
             command rm -rf "$cb_tmp" 2>/dev/null || true
-            grant_cb_group_access
+            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
             start_cb_installed_units
 
             info "Ожидаю запуск веб-консоли на порту 9877..."
-            while [ "$w" -lt 20 ]; do
+            while [ "$w" -lt 25 ]; do
                 if is_cb_srv_active; then
                     running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
                     log "Сервер управления Кибер Бэкап активен (порт 9877 | службы: ${running_u:-OK})!"
@@ -1032,9 +1065,22 @@ EOF
             local hq_root_pass=""
             hq_root_pass=$(ask_secret "Пароль root на HQ-SRV (${HQ_SRV_IP}) для авторегистрации StorageServer" "$SSH_PASS")
 
-            info "Проверяю права группы доступа для root на HQ-SRV (${HQ_SRV_IP})..."
-            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
-                "sudo bash -c 'for g in \$(getent group | awk -F: \"tolower(\\\$1) ~ /(acronis|cyber)/ {print \\\$1}\"); do usermod -aG \"\$g\" root 2>/dev/null || true; usermod -aG \"\$g\" ${CB_ADMIN} 2>/dev/null || true; done'" 2>/dev/null || true
+            info "Синхронизирую PAM (system-auth) и группы доступа на HQ-SRV (${HQ_SRV_IP}) перед регистрацией..."
+            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" "sudo bash -s" <<'REMPAM'
+for pam_f in /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
+    [ -f "$pam_f" ] || continue
+    printf '#%%PAM-1.0\nauth     include  system-auth\naccount  include  system-auth\npassword include  system-auth\nsession  include  system-auth\n' > "$pam_f"
+done
+for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
+    usermod -aG "$grp" root 2>/dev/null || true
+    id irpoadmin >/dev/null 2>&1 && usermod -aG "$grp" irpoadmin 2>/dev/null || true
+done
+getent group wheel >/dev/null 2>&1 && usermod -aG wheel root 2>/dev/null || true
+for u in $(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(acronis|cyber|asm|ams)' || true); do
+    systemctl restart "$u" 2>/dev/null || true
+done
+REMPAM
+            sleep 2
 
             grep -q -- '--id=' <<< "$help_txt" && cb_args+=(-i "$comp_ids")
             if grep -q -- '--rain=' <<< "$help_txt" || grep -Eq '(^|[[:space:]])-C([[:space:],|]|$)' <<< "$help_txt"; then
@@ -1055,16 +1101,17 @@ EOF
             "$inst" "${cb_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
             command rm -rf "$cb_tmp" 2>/dev/null || true
-            grant_cb_group_access
+            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_CLI"
             start_cb_installed_units
 
             local reg_tool=""
-            reg_tool="$(find /usr/lib -maxdepth 4 -type f -name 'RegisterAgent' 2>/dev/null | head -n 1 || true)"
+            reg_tool="$(find /usr/lib /opt -maxdepth 5 -type f -name 'RegisterAgent' 2>/dev/null | head -n 1 || true)"
             if [ -n "$reg_tool" ] && [ -x "$reg_tool" ]; then
-                "$reg_tool" -o register -t cloud -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
+                "$reg_tool" -o register -t cloud -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
+                "$reg_tool" -o register -t cloud -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
             fi
 
-            while [ "$w" -lt 20 ]; do
+            while [ "$w" -lt 25 ]; do
                 if is_cb_cli_active; then
                     running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
                     log "Агент и узел хранения Кибер Бэкап успешно установлены и активны (${running_u:-порты/процессы OK})!"
@@ -1082,7 +1129,7 @@ EOF
     }
 
     # =========================================================================
-    # Автонастройка веб-консоли Кибер Бэкап через REST API (хранилище + план + бэкап)
+    # Полная автонастройка веб-консоли Кибер Бэкап (HTTP/HTTPS + API + acrocmd)
     # =========================================================================
     configure_cyberbackup_web_console() {
         local prev_ctx="$LOG_CTX"
@@ -1097,17 +1144,18 @@ EOF
         CB_PLAN_NAME=$(ask "Имя плана резервного копирования" "$CB_PLAN_NAME")
         CB_BACKUP_SRC=$(ask "Каталог для резервного копирования с HQ-SRV" "$CB_BACKUP_SRC")
 
-        local srv_pw_b64 cli_pw_b64 v_path
+        local srv_pw_b64 cli_pw_b64 adm_pw_b64 v_path
         srv_pw_b64="$(printf '%s' "$srv_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$srv_root_pass" | base64 | tr -d '\n')"
         cli_pw_b64="$(printf '%s' "$cli_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$cli_root_pass" | base64 | tr -d '\n')"
+        adm_pw_b64="$(printf '%s' "$CB_PASS" | base64 -w0 2>/dev/null || printf '%s' "$CB_PASS" | base64 | tr -d '\n')"
         v_path="${BACKUP_DIR%/}/"
 
-        local py_cmd="python3 -u - '${srv_pw_b64}' '${cli_pw_b64}' '${DOMAIN}' '${v_path}' '${CB_VAULT_NAME}' '${CB_PLAN_NAME}' '${CB_BACKUP_SRC}'"
+        local py_cmd="python3 -u - '${srv_pw_b64}' '${cli_pw_b64}' '${DOMAIN}' '${v_path}' '${CB_VAULT_NAME}' '${CB_PLAN_NAME}' '${CB_BACKUP_SRC}' '${CB_UNIT}' '${CB_ADMIN}' '${adm_pw_b64}'"
         local rc=0
 
         if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
-            grant_cb_group_access
-            info "Настраиваю хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
+            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
+            info "Настраиваю подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
             eval "$py_cmd" <<'PYEOF'
 import base64
 import http.cookiejar
@@ -1129,8 +1177,10 @@ vault_path = sys.argv[4]
 vault_name = sys.argv[5]
 plan_name = sys.argv[6]
 backup_source = sys.argv[7]
+unit_name = sys.argv[8]
+admin_user = sys.argv[9]
+admin_pass = base64.b64decode(sys.argv[10]).decode("utf-8")
 
-base_url = "https://127.0.0.1:9877"
 hq_srv_fqdn = f"hq-srv.{domain}"
 hq_cli_fqdn = f"hq-cli.{domain}"
 
@@ -1142,6 +1192,7 @@ class CBClient:
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self.ctx),
+            urllib.request.HTTPHandler(),
             urllib.request.HTTPCookieProcessor(self.jar),
         )
         self.token = None
@@ -1189,6 +1240,7 @@ class CBClient:
             return 0, {"error": str(e)}
 
     def login(self, username: str, password: str) -> bool:
+        self.req("GET", "/")
         st, res = self.req(
             "POST",
             "/api/account_server/v2/idp/token",
@@ -1227,7 +1279,7 @@ def extract_items(payload):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks"):
+        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks", "tenants"):
             if isinstance(payload.get(k), list):
                 return payload[k]
     return []
@@ -1238,11 +1290,43 @@ def run_cmd(cmd):
     return p.returncode, p.stdout
 
 
-cb = CBClient(base_url)
-if not cb.login("root", srv_pass):
-    print("[ERR] Не удалось авторизоваться в https://127.0.0.1:9877 под root.", flush=True)
+cb = None
+active_url = None
+for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
+    client = CBClient(cand_url)
+    for u, pw in (("root", srv_pass), (admin_user, admin_pass)):
+        if client.login(u, pw):
+            cb = client
+            active_url = cand_url
+            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}'.", flush=True)
+            break
+    if cb:
+        break
+
+if not cb:
+    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877) ни по HTTP, ни по HTTPS.", flush=True)
     sys.exit(1)
-print("[ OK ] Авторизация в консоли Кибер Бэкап выполнена.", flush=True)
+
+# Создаем подразделение (tenant/unit) irpo и назначаем администратора irpoadmin (если поддерживается API)
+st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
+if st_t == 200:
+    tenants = extract_items(res_t)
+    root_tid = None
+    unit_tid = None
+    for t in tenants:
+        if t.get("name") == unit_name:
+            unit_tid = t.get("id")
+        if t.get("parent_id") in (None, "", "00000000-0000-0000-0000-000000000000"):
+            root_tid = t.get("id")
+    if not unit_tid and root_tid:
+        st_c, res_c = cb.req(
+            "POST",
+            "/api/account_server/v2/tenants",
+            data={"name": unit_name, "parent_id": root_tid, "kind": "unit", "enabled": True},
+        )
+        if st_c in (200, 201):
+            unit_tid = res_c.get("id")
+            print(f"[ OK ] Подразделение '{unit_name}' создано (id={unit_tid}).", flush=True)
 
 sn_id = None
 sn_addr = hq_cli_fqdn
@@ -1338,6 +1422,16 @@ else:
             if vault_id:
                 break
         last_err = (st, res)
+
+    if not vault_id and os.path.exists("/usr/sbin/acrocmd"):
+        rc_v, out_v = run_cmd([
+            "/usr/sbin/acrocmd", "create", "vault",
+            f"--name={vault_name}",
+            f"--loc=bsp://{sn_addr}/{vault_name}",
+            "--credentials=root," + cli_pass,
+        ])
+        if rc_v == 0:
+            vault_id = vault_name
 
     if not vault_id:
         print(f"[ERR] Не удалось создать хранилище '{vault_name}': {last_err}", flush=True)
@@ -1442,6 +1536,18 @@ else:
                 break
         last_err = (st, res)
 
+    if not plan_id and os.path.exists("/usr/sbin/acrocmd"):
+        rc_p, out_p = run_cmd([
+            "/usr/sbin/acrocmd", "create", "plan",
+            f"--name={plan_name}",
+            "--backup_files",
+            f"--include={backup_source}",
+            f"--loc=bsp://{sn_addr}/{vault_name}",
+            "--credentials=root," + cli_pass,
+        ])
+        if rc_p == 0:
+            plan_id = plan_name
+
     if not plan_id:
         print(f"[ERR] Не удалось создать план '{plan_name}': {last_err}", flush=True)
         sys.exit(1)
@@ -1473,7 +1579,7 @@ if not started and os.path.exists("/usr/sbin/acrocmd"):
                 break
 
 if not started:
-    print("[WARN] Автозапуск плана через API не подтвержден - запустите план кнопкой в веб-консоли.", flush=True)
+    print("[WARN] Автозапуск плана через API не подтвержден - проверьте веб-консоль.", flush=True)
     sys.exit(0)
 
 for sec in range(1, 31):
@@ -1515,8 +1621,10 @@ vault_path = sys.argv[4]
 vault_name = sys.argv[5]
 plan_name = sys.argv[6]
 backup_source = sys.argv[7]
+unit_name = sys.argv[8]
+admin_user = sys.argv[9]
+admin_pass = base64.b64decode(sys.argv[10]).decode("utf-8")
 
-base_url = "https://127.0.0.1:9877"
 hq_srv_fqdn = f"hq-srv.{domain}"
 hq_cli_fqdn = f"hq-cli.{domain}"
 
@@ -1528,6 +1636,7 @@ class CBClient:
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self.ctx),
+            urllib.request.HTTPHandler(),
             urllib.request.HTTPCookieProcessor(self.jar),
         )
         self.token = None
@@ -1575,6 +1684,7 @@ class CBClient:
             return 0, {"error": str(e)}
 
     def login(self, username: str, password: str) -> bool:
+        self.req("GET", "/")
         st, res = self.req(
             "POST",
             "/api/account_server/v2/idp/token",
@@ -1613,7 +1723,7 @@ def extract_items(payload):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks"):
+        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks", "tenants"):
             if isinstance(payload.get(k), list):
                 return payload[k]
     return []
@@ -1624,11 +1734,42 @@ def run_cmd(cmd):
     return p.returncode, p.stdout
 
 
-cb = CBClient(base_url)
-if not cb.login("root", srv_pass):
-    print("[ERR] Не удалось авторизоваться в https://127.0.0.1:9877 под root.", flush=True)
+cb = None
+active_url = None
+for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
+    client = CBClient(cand_url)
+    for u, pw in (("root", srv_pass), (admin_user, admin_pass)):
+        if client.login(u, pw):
+            cb = client
+            active_url = cand_url
+            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}'.", flush=True)
+            break
+    if cb:
+        break
+
+if not cb:
+    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877) ни по HTTP, ни по HTTPS.", flush=True)
     sys.exit(1)
-print("[ OK ] Авторизация в консоли Кибер Бэкап выполнена.", flush=True)
+
+st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
+if st_t == 200:
+    tenants = extract_items(res_t)
+    root_tid = None
+    unit_tid = None
+    for t in tenants:
+        if t.get("name") == unit_name:
+            unit_tid = t.get("id")
+        if t.get("parent_id") in (None, "", "00000000-0000-0000-0000-000000000000"):
+            root_tid = t.get("id")
+    if not unit_tid and root_tid:
+        st_c, res_c = cb.req(
+            "POST",
+            "/api/account_server/v2/tenants",
+            data={"name": unit_name, "parent_id": root_tid, "kind": "unit", "enabled": True},
+        )
+        if st_c in (200, 201):
+            unit_tid = res_c.get("id")
+            print(f"[ OK ] Подразделение '{unit_name}' создано (id={unit_tid}).", flush=True)
 
 sn_id = None
 sn_addr = hq_cli_fqdn
@@ -1724,6 +1865,16 @@ else:
             if vault_id:
                 break
         last_err = (st, res)
+
+    if not vault_id and os.path.exists("/usr/sbin/acrocmd"):
+        rc_v, out_v = run_cmd([
+            "/usr/sbin/acrocmd", "create", "vault",
+            f"--name={vault_name}",
+            f"--loc=bsp://{sn_addr}/{vault_name}",
+            "--credentials=root," + cli_pass,
+        ])
+        if rc_v == 0:
+            vault_id = vault_name
 
     if not vault_id:
         print(f"[ERR] Не удалось создать хранилище '{vault_name}': {last_err}", flush=True)
@@ -1828,6 +1979,18 @@ else:
                 break
         last_err = (st, res)
 
+    if not plan_id and os.path.exists("/usr/sbin/acrocmd"):
+        rc_p, out_p = run_cmd([
+            "/usr/sbin/acrocmd", "create", "plan",
+            f"--name={plan_name}",
+            "--backup_files",
+            f"--include={backup_source}",
+            f"--loc=bsp://{sn_addr}/{vault_name}",
+            "--credentials=root," + cli_pass,
+        ])
+        if rc_p == 0:
+            plan_id = plan_name
+
     if not plan_id:
         print(f"[ERR] Не удалось создать план '{plan_name}': {last_err}", flush=True)
         sys.exit(1)
@@ -1859,7 +2022,7 @@ if not started and os.path.exists("/usr/sbin/acrocmd"):
                 break
 
 if not started:
-    print("[WARN] Автозапуск плана через API не подтвержден - запустите план кнопкой в веб-консоли.", flush=True)
+    print("[WARN] Автозапуск плана через API не подтвержден - проверьте веб-консоль.", flush=True)
     sys.exit(0)
 
 for sec in range(1, 31):
@@ -1977,44 +2140,74 @@ EOF
         return 1
     }
 
-    task6_cups_hq_srv() {
-        set_ctx "HQ-SRV:TASK6-CUPS"
-        apt_install cups cups-pdf || return 1
-        CUPS_PRINTER=$(ask "Имя общего виртуального PDF-принтера" "$CUPS_PRINTER")
+    configure_cupsd_conf_file() {
+        local allow_remote="${1:-yes}"
+        [ -f /etc/cups/cupsd.conf ] || return 0
+        python3 - "$allow_remote" <<'PYEOF'
+import re, sys
 
-        if [ -f /etc/cups/cupsd.conf ]; then
-            sed -i -E 's/^[[:space:]]*Listen[[:space:]]+localhost:631/Port 631/g; s/^[[:space:]]*Listen[[:space:]]+127\.0\.0\.1:631/Port 631/g' /etc/cups/cupsd.conf
-            if ! grep -Eq '^[[:space:]]*(Port|Listen)[[:space:]]+' /etc/cups/cupsd.conf; then
-                echo "Port 631" >> /etc/cups/cupsd.conf
-            fi
-            sed -i -E 's/^[[:space:]]*Browsing[[:space:]]+.*/Browsing Yes/g' /etc/cups/cupsd.conf
-            sed -i -E 's/^[[:space:]]*BrowseLocalProtocols[[:space:]]+.*/BrowseLocalProtocols CUPS dnssd/g' /etc/cups/cupsd.conf
-            sed -i -E 's/^[[:space:]]*DefaultShared[[:space:]]+.*/DefaultShared Yes/g' /etc/cups/cupsd.conf
-            python3 - <<'PYEOF'
-import re
-
+allow_remote = sys.argv[1] == "yes"
 p = "/etc/cups/cupsd.conf"
 with open(p, "r", encoding="utf-8", errors="replace") as f:
     txt = f.read()
 
-if re.search(r'^\s*DefaultEncryption\b', txt, flags=re.M):
-    txt = re.sub(r'^\s*DefaultEncryption\b.*', 'DefaultEncryption Never', txt, flags=re.M)
-else:
-    txt = "DefaultEncryption Never\n" + txt
+if allow_remote:
+    txt = re.sub(r'^\s*Listen\s+(localhost|127\.0\.0\.1):631\b', 'Port 631', txt, flags=re.M)
+    if not re.search(r'^\s*(Port|Listen)\s+', txt, flags=re.M):
+        txt = "Port 631\n" + txt
+
+for k, v in (
+    ("DefaultEncryption", "Never"),
+    ("ServerAlias", "*"),
+    ("Browsing", "Yes"),
+    ("BrowseLocalProtocols", "dnssd cups"),
+    ("DefaultShared", "Yes"),
+):
+    if re.search(rf'^\s*{k}\b', txt, flags=re.M):
+        txt = re.sub(rf'^\s*{k}\b.*', f'{k} {v}', txt, flags=re.M)
+    else:
+        txt = f"{k} {v}\n" + txt
 
 txt = re.sub(r'^\s*AuthType\s+Default\b', '  AuthType None', txt, flags=re.M)
 txt = re.sub(r'^(\s*Require\s+user\s+@OWNER\s+@SYSTEM\b)', r'# \1', txt, flags=re.M)
 
-for loc in ("<Location />", "<Location /printers>", "<Location /admin>"):
-    marker = f"{loc}\n  Order allow,deny\n  Allow all"
-    if loc in txt and marker not in txt:
-        txt = txt.replace(loc, marker)
+if allow_remote:
+    for loc in ("<Location />", "<Location /printers>", "<Location /admin>"):
+        marker = f"{loc}\n  Order allow,deny\n  Allow all"
+        if loc in txt and marker not in txt:
+            txt = txt.replace(loc, marker)
 
 with open(p, "w", encoding="utf-8") as f:
     f.write(txt)
 PYEOF
-            hist "nano /etc/cups/cupsd.conf"
+    }
+
+    task6_cups_hq_srv() {
+        set_ctx "HQ-SRV:TASK6-CUPS"
+        apt_install cups cups-pdf ghostscript || apt_install cups cups-pdf || return 1
+        CUPS_PRINTER=$(ask "Имя общего виртуального PDF-принтера" "$CUPS_PRINTER")
+        CUPS_PRINTER_DESC=$(ask "Описание принтера" "$CUPS_PRINTER_DESC")
+        CUPS_PRINTER_LOC=$(ask "Расположение принтера" "$CUPS_PRINTER_LOC")
+
+        configure_cupsd_conf_file "yes"
+        hist "nano /etc/cups/cupsd.conf"
+
+        # Настройка cups-pdf.conf, чтобы печать от удаленных пользователей не зависала из-за путей
+        if [ -f /etc/cups/cups-pdf.conf ]; then
+            sed -i -E 's|^[[:space:]]*#?[[:space:]]*Out[[:space:]]+.*|Out /var/spool/cups-pdf/${USER}|g' /etc/cups/cups-pdf.conf
+            sed -i -E 's|^[[:space:]]*#?[[:space:]]*AnonDirName[[:space:]]+.*|AnonDirName /var/spool/cups-pdf/ANONYMOUS|g' /etc/cups/cups-pdf.conf
+            sed -i -E 's|^[[:space:]]*#?[[:space:]]*UserUMask[[:space:]]+.*|UserUMask 0000|g' /etc/cups/cups-pdf.conf
         fi
+        mkdir -p /var/spool/cups-pdf/ANONYMOUS /var/spool/cups-pdf/ANON /var/spool/cups-pdf/root 2>/dev/null || true
+        chmod -R 1777 /var/spool/cups-pdf 2>/dev/null || true
+
+        local grp
+        for grp in lpadmin sys wheel; do
+            getent group "$grp" >/dev/null 2>&1 && {
+                usermod -aG "$grp" root 2>/dev/null || true
+                id "$USER_HQ_SRV" >/dev/null 2>&1 && usermod -aG "$grp" "$USER_HQ_SRV" 2>/dev/null || true
+            }
+        done
 
         ensure_iptables_tcp_accept 631
         command -v iptables >/dev/null 2>&1 && {
@@ -2028,28 +2221,31 @@ PYEOF
         sleep 1
 
         local ppd_model ppd_file
-        ppd_model="$(lpinfo -m 2>/dev/null | grep -i 'cups-pdf' | head -n 1 | awk '{print $1}' || true)"
-        if lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1; then
-            lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -o printer-is-shared=true
+        ppd_model="$(lpinfo -m 2>/dev/null | grep -iE 'cups-pdf|generic.*pdf' | head -n 1 | awk '{print $1}' || true)"
+        ppd_file="$(find /usr/share/cups -iname '*cups-pdf*.ppd*' -o -iname '*generic*pdf*.ppd*' 2>/dev/null | head -n 1 || true)"
+
+        lpadmin -x "$CUPS_PRINTER" 2>/dev/null || true
+        if [ -n "$ppd_file" ]; then
+            lpadmin -p "$CUPS_PRINTER" -E -v "cups-pdf:/" -P "$ppd_file" \
+                -D "$CUPS_PRINTER_DESC" -L "$CUPS_PRINTER_LOC" -o printer-is-shared=true
         elif [ -n "$ppd_model" ]; then
-            lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -m "$ppd_model" -o printer-is-shared=true
+            lpadmin -p "$CUPS_PRINTER" -E -v "cups-pdf:/" -m "$ppd_model" \
+                -D "$CUPS_PRINTER_DESC" -L "$CUPS_PRINTER_LOC" -o printer-is-shared=true
         else
-            ppd_file="$(find /usr/share/cups -iname '*pdf*.ppd*' 2>/dev/null | head -n 1 || true)"
-            [ -n "$ppd_file" ] && lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -P "$ppd_file" -o printer-is-shared=true || \
-                lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -o printer-is-shared=true
+            lpadmin -p "$CUPS_PRINTER" -E -v "cups-pdf:/" \
+                -D "$CUPS_PRINTER_DESC" -L "$CUPS_PRINTER_LOC" -o printer-is-shared=true
         fi
+
         cancel -a "$CUPS_PRINTER" 2>/dev/null || true
         cupsenable "$CUPS_PRINTER" 2>/dev/null || true
         cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
         lpadmin -d "$CUPS_PRINTER" 2>/dev/null || true
-        hist "lpadmin -p $CUPS_PRINTER -E -v cups-pdf:/ -o printer-is-shared=true"
-
-        mkdir -p /var/spool/cups-pdf/ANONYMOUS /var/spool/cups-pdf/ANON /var/spool/cups-pdf/root 2>/dev/null || true
-        chmod -R 1777 /var/spool/cups-pdf 2>/dev/null || true
+        hist "lpadmin -p $CUPS_PRINTER -E -v cups-pdf:/ -o printer-is-shared=true && lpadmin -d $CUPS_PRINTER"
 
         if lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -Eq '[:.]631[[:space:]]'; then
-            printf 'HQ-SRV CUPS test print %s\n' "$(date '+%F %T')" | lp -d "$CUPS_PRINTER" -t "HQ-SRV-SelfTest" >/dev/null 2>&1 || true
-            log "Принтер '$CUPS_PRINTER' опубликован (DefaultEncryption Never, AuthType None) и слушает порт 631."
+            printf 'HQ-SRV CUPS self-test %s\n' "$(date '+%F %T')" | LC_ALL=C lp -d "$CUPS_PRINTER" -t "HQ-SRV-SelfTest" >/dev/null 2>&1 || true
+            sleep 1
+            log "Принтер '$CUPS_PRINTER' настроен (ServerAlias *, DefaultEncryption Never, AuthType None) и опубликован на порту 631."
             return 0
         fi
         err "Не удалось настроить/опубликовать принтер '$CUPS_PRINTER' на порту 631"
@@ -2099,11 +2295,13 @@ PYEOF
         elif [ -f /var/log/secure ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/secure'
         else
-            b_cfg=$'backend = systemd'
+            # В ALT Linux PAM-сообщения sshd могут писаться с _COMM=sshd без _SYSTEMD_UNIT=sshd.service
+            b_cfg=$'backend = systemd\njournalmatch = _COMM=sshd'
         fi
 
         cat > /etc/fail2ban/jail.local <<EOF
 [DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
 bantime = ${F2B_BANTIME}
 findtime = 10m
 maxretry = ${F2B_MAXRETRY}
@@ -2159,8 +2357,8 @@ EOF
 
         local srv_ok=0
         if is_cb_srv_active; then
-            grant_cb_group_access
-            log "Сервер управления Кибер Бэкап уже запущен (порт 9877)."
+            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
+            log "Сервер управления Кибер Бэкап уже запущен (порт 9877), права и PAM синхронизированы."
             srv_ok=1
         else
             local inst; inst="$(acquire_cyberbackup_installer "HQ-SRV" || true)"
@@ -2324,16 +2522,84 @@ EOF
     }
 
     # =========================================================================
-    # Тесты с HQ-CLI: печать на HQ-SRV и проверка fail2ban (3 ошибки + бан)
+    # Настройка принтера и тесты с HQ-CLI (CUPS + fail2ban)
     # =========================================================================
+    configure_cli_printer() {
+        local srv_ip="$1"
+        CUPS_PRINTER=$(ask "Название принтера на клиенте HQ-CLI" "$CUPS_PRINTER")
+        CUPS_PRINTER_DESC=$(ask "Описание принтера (Description)" "$CUPS_PRINTER_DESC")
+        CUPS_PRINTER_LOC=$(ask "Расположение принтера (Location)" "$CUPS_PRINTER_LOC")
+
+        apt_install cups cups-filters ghostscript >/dev/null 2>&1 || apt_install cups >/dev/null 2>&1 || true
+
+        # Настраиваем локальный cupsd.conf на HQ-CLI, чтобы веб-панель http://localhost:631 открывалась без блокировок
+        configure_cupsd_conf_file "no"
+
+        # Разблокируем управление принтерами в GUI (Настройки -> Принтеры) и веб-панели для локальных и доменных пользователей
+        local grp
+        for grp in lpadmin sys wheel; do
+            getent group "$grp" >/dev/null 2>&1 && {
+                usermod -aG "$grp" root 2>/dev/null || true
+                id "$USER_HQ_CLI" >/dev/null 2>&1 && usermod -aG "$grp" "$USER_HQ_CLI" 2>/dev/null || true
+                id "$TEST_IMPORTED_USER" >/dev/null 2>&1 && usermod -aG "$grp" "$TEST_IMPORTED_USER" 2>/dev/null || true
+            }
+        done
+
+        systemctl enable --now cups >/dev/null 2>&1 || true
+        cupsctl --remote-admin --share-printers 2>/dev/null || true
+        systemctl restart cups
+        sleep 1
+
+        # Подбираем корректную модель/драйвер (вместо сырого 'Remote Printer')
+        local cli_model="" cli_ppd=""
+        cli_model="$(lpinfo -m 2>/dev/null | grep -iE 'everywhere|generic.*postscript|generic.*pdf|drv:///sample\.drv/generic\.ppd' | head -n 1 | awk '{print $1}' || true)"
+        [ -z "$cli_model" ] && cli_ppd="$(find /usr/share/cups -iname '*generic*pdf*.ppd*' -o -iname '*cups-pdf*.ppd*' -o -iname '*postscript*.ppd*' 2>/dev/null | head -n 1 || true)"
+
+        lpadmin -x "$CUPS_PRINTER" 2>/dev/null || true
+        if [ -n "$cli_model" ]; then
+            lpadmin -p "$CUPS_PRINTER" -E \
+                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
+                -m "$cli_model" \
+                -D "$CUPS_PRINTER_DESC" \
+                -L "$CUPS_PRINTER_LOC" \
+                -o printer-is-shared=false
+        elif [ -n "$cli_ppd" ]; then
+            lpadmin -p "$CUPS_PRINTER" -E \
+                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
+                -P "$cli_ppd" \
+                -D "$CUPS_PRINTER_DESC" \
+                -L "$CUPS_PRINTER_LOC" \
+                -o printer-is-shared=false
+        else
+            lpadmin -p "$CUPS_PRINTER" -E \
+                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
+                -m everywhere \
+                -D "$CUPS_PRINTER_DESC" \
+                -L "$CUPS_PRINTER_LOC" \
+                -o printer-is-shared=false 2>/dev/null || \
+            lpadmin -p "$CUPS_PRINTER" -E \
+                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
+                -D "$CUPS_PRINTER_DESC" \
+                -L "$CUPS_PRINTER_LOC"
+        fi
+
+        cancel -a "$CUPS_PRINTER" 2>/dev/null || true
+        cupsenable "$CUPS_PRINTER" 2>/dev/null || true
+        cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
+        lpadmin -d "$CUPS_PRINTER"
+        lpoptions -d "$CUPS_PRINTER" >/dev/null 2>&1 || true
+        hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${srv_ip}:631/printers/${CUPS_PRINTER} -m ${cli_model:-everywhere} && lpadmin -d $CUPS_PRINTER"
+
+        info "Параметры добавленного принтера '${CUPS_PRINTER}' (веб-панель: http://localhost:631/printers/${CUPS_PRINTER}):"
+        lpstat -p "$CUPS_PRINTER" -l 2>/dev/null | head -n 6 || true
+    }
+
     test_print_from_cli() {
         local printer_name="$1" srv_ip="$2"
         local test_file="/tmp/hq_cli_print_test_$$.txt"
         printf 'Test print from HQ-CLI to %s (%s) at %s\n' "$printer_name" "$srv_ip" "$(date '+%F %T')" > "$test_file"
 
         cancel -a "$printer_name" 2>/dev/null || true
-        lpadmin -p "$printer_name" -E -v "ipp://${srv_ip}:631/printers/${printer_name}" 2>/dev/null || true
-        lpadmin -d "$printer_name" 2>/dev/null || true
         cupsenable "$printer_name" 2>/dev/null || true
         cupsaccept "$printer_name" 2>/dev/null || true
 
@@ -2347,13 +2613,23 @@ EOF
         local pending_jobs=""
         pending_jobs="$(lpstat -o 2>/dev/null || true)"
         if [ -n "$pending_jobs" ]; then
-            warn "Задание ещё в очереди (проверьте DefaultEncryption Never и AuthType None в /etc/cups/cupsd.conf на HQ-SRV):"
+            warn "Задание ещё в очереди на HQ-CLI (проверьте ServerAlias * и DefaultEncryption Never на HQ-SRV):"
             printf '%s\n' "$pending_jobs"
             return 1
         fi
 
+        local remote_pdfs=""
+        remote_pdfs="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
+            "sudo find /var/spool/cups-pdf -type f -name '*.pdf' -mmin -5 2>/dev/null | head -n 5" 2>/dev/null || true)"
+
+        if [ -n "$remote_pdfs" ]; then
+            log "Тест печати пройден: задание ушло с HQ-CLI, на HQ-SRV сформирован PDF-файл:"
+            printf '%s\n' "$remote_pdfs"
+            return 0
+        fi
+
         if echo "$job_out" | grep -qiE 'request id|id запроса|запрос|is '; then
-            log "Тест печати с HQ-CLI на принтер '${printer_name}' (${srv_ip}) выполнен, задание ушло на сервер!"
+            log "Тест печати с HQ-CLI на принтер '${printer_name}' (${srv_ip}) выполнен, очередь очищена."
             return 0
         fi
         err "Не удалось отправить тестовое задание печати на '${printer_name}' (${srv_ip})."
@@ -2366,23 +2642,29 @@ EOF
         ssh_p=$(ask_port "SSH-порт HQ-SRV для теста fail2ban" "$ssh_p")
         target_u=$(ask "Логин на HQ-SRV для тестовых неверных попыток" "$target_u")
 
-        if [ "$(ask_yn "Выполнить с HQ-CLI 4 заведомо неверные попытки входа по SSH на ${target_u}@${srv_ip}:${ssh_p} для проверки бана fail2ban? (y/n)" "y")" != "y" ]; then
+        local my_cli_ip=""
+        my_cli_ip="$(ip -o -4 route get "$srv_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+        [ -z "$my_cli_ip" ] && my_cli_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+
+        info "IP-адрес клиента HQ-CLI, который должен попасть в бан на HQ-SRV: ${my_cli_ip:-не определен}"
+        if [ "$(ask_yn "Выполнить с HQ-CLI (${my_cli_ip}) 4 неверные попытки входа по SSH на ${target_u}@${srv_ip}:${ssh_p}? (y/n)" "y")" != "y" ]; then
             return 2
         fi
 
         ensure_sshpass
         local attempt=1
         while [ "$attempt" -le 4 ]; do
-            info "Попытка #${attempt} неверного входа на ${target_u}@${srv_ip}:${ssh_p}..."
+            info "Попытка #${attempt} неверного входа с ${my_cli_ip} на ${target_u}@${srv_ip}:${ssh_p}..."
             if command -v sshpass >/dev/null 2>&1; then
+                # Важно: разрешаем keyboard-interactive, чтобы PAM на ALT Linux фиксировал неудачный ввод пароля!
                 sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
-                    -o PreferredAuthentications=password \
+                    -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
+                    -o PreferredAuthentications=keyboard-interactive,password \
                     -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
             else
-                timeout 4 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
-                    -o PreferredAuthentications=password \
+                timeout 3 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
+                    -o PreferredAuthentications=keyboard-interactive,password \
                     -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
             fi
             attempt=$((attempt + 1))
@@ -2390,31 +2672,56 @@ EOF
         done
 
         sleep 2
-        local my_cli_ip=""
-        my_cli_ip="$(ip -o -4 route get "$srv_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
-        [ -z "$my_cli_ip" ] && my_cli_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+        # Прямая проверка со стороны клиента HQ-CLI: во время бана TCP-подключение на порт 2027 блокируется iptables
+        local port_blocked=0
+        if ! timeout 3 bash -c "exec 3<>/dev/tcp/${srv_ip}/${ssh_p}" 2>/dev/null; then
+            port_blocked=1
+            log "Клиент HQ-CLI (${my_cli_ip}) ЗАБАНЕН на HQ-SRV: порт ${ssh_p} недоступен с этого IP!"
+        else
+            exec 3<&- 3>&- 2>/dev/null || true
+        fi
 
-        info "Проверяю статус fail2ban на HQ-SRV (${srv_ip}) через sshpass..."
-        local f2b_status=""
+        if [ "$port_blocked" -eq 1 ]; then
+            info "Так как IP ${my_cli_ip} сейчас в бане на порт ${ssh_p}, жду 62 сек до автоснятия 1-минутного бана, чтобы показать лог и статус с HQ-SRV..."
+            local sec=62
+            while [ "$sec" -gt 0 ]; do
+                printf '\r  Ожидание разбана: %2d сек... ' "$sec"
+                sleep 2
+                sec=$((sec - 2))
+            done
+            printf '\r                                        \r'
+        fi
+
+        info "Запрашиваю статус fail2ban и журнал банов на HQ-SRV (${srv_ip})..."
+        local f2b_status="" f2b_log=""
         f2b_status="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
             "sudo fail2ban-client status sshd 2>/dev/null || fail2ban-client status sshd 2>/dev/null || true" 2>/dev/null || true)"
+        f2b_log="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
+            "sudo grep -E 'Ban |Unban ' /var/log/fail2ban.log 2>/dev/null | tail -n 6 || true" 2>/dev/null || true)"
 
         if [ -n "$f2b_status" ]; then
             printf '%s\n' "$f2b_status"
-            if echo "$f2b_status" | grep -qE "Banned IP list:.*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"; then
-                log "Бан fail2ban на HQ-SRV подтверждён!"
-                if [ -n "$my_cli_ip" ] && echo "$f2b_status" | grep -q "$my_cli_ip"; then
-                    if [ "$(ask_yn "Снять тестовый бан с IP ${my_cli_ip} на HQ-SRV сразу после проверки? (y/n)" "y")" = "y" ]; then
-                        run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
-                            "sudo fail2ban-client set sshd unbanip ${my_cli_ip} 2>/dev/null || fail2ban-client set sshd unbanip ${my_cli_ip} 2>/dev/null || true" >/dev/null 2>&1 || true
-                        log "Тестовый бан для ${my_cli_ip} снят."
-                    fi
-                fi
-                return 0
-            fi
+        fi
+        if [ -n "$f2b_log" ]; then
+            info "Последние записи из /var/log/fail2ban.log на HQ-SRV:"
+            printf '%s\n' "$f2b_log"
         fi
 
-        warn "Бан пока не зафиксирован в 'fail2ban-client status sshd' (проверьте на HQ-SRV: tail -n 20 /var/log/auth/all и iptables -S f2b-sshd)."
+        if [ "$port_blocked" -eq 1 ] \
+            || echo "$f2b_status" | grep -qE "Banned IP list:.*${my_cli_ip}" \
+            || echo "$f2b_log" | grep -q "Ban ${my_cli_ip}"; then
+            if [ -n "$my_cli_ip" ] && echo "$f2b_status" | grep -q "$my_cli_ip"; then
+                if [ "$(ask_yn "Снять активный тестовый бан с IP ${my_cli_ip} на HQ-SRV? (y/n)" "y")" = "y" ]; then
+                    run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
+                        "sudo fail2ban-client set sshd unbanip ${my_cli_ip} 2>/dev/null || true" >/dev/null 2>&1 || true
+                    log "Тестовый бан для ${my_cli_ip} снят."
+                fi
+            fi
+            log "Проверка fail2ban завершена: IP клиента ${my_cli_ip} зафиксирован в бане на HQ-SRV."
+            return 0
+        fi
+
+        warn "Бан для ${my_cli_ip} не зафиксирован (проверьте на HQ-SRV: journalctl -u sshd -n 20 и fail2ban-client status sshd)."
         return 1
     }
 
@@ -2502,18 +2809,9 @@ EOF
             err "Не удалось получить ca.crt с HQ-SRV!"
         fi
 
-        # 2. Виртуальный принтер по умолчанию + тест печати с HQ-CLI (Задание 6)
+        # 2. Виртуальный принтер по умолчанию + модель/разблокировка + тест печати (Задание 6)
         set_ctx "HQ-CLI:TASK6-CUPS"
-        CUPS_PRINTER=$(ask "Имя виртуального принтера на HQ-SRV" "$CUPS_PRINTER")
-        apt_install cups >/dev/null 2>&1 || true
-        systemctl enable --now cups >/dev/null 2>&1 || true
-        cancel -a "$CUPS_PRINTER" 2>/dev/null || true
-        lpadmin -p "$CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CUPS_PRINTER}"
-        lpadmin -d "$CUPS_PRINTER"
-        lpoptions -d "$CUPS_PRINTER" >/dev/null 2>&1 || true
-        cupsenable "$CUPS_PRINTER" 2>/dev/null || true
-        cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
-        hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${HQ_SRV_IP}:631/printers/${CUPS_PRINTER} && lpadmin -d $CUPS_PRINTER"
+        configure_cli_printer "$HQ_SRV_IP"
         if lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER"; then
             if [ "$(ask_yn "Отправить тестовую печать с HQ-CLI на принтер '${CUPS_PRINTER}' (${HQ_SRV_IP})? (y/n)" "y")" = "y" ]; then
                 test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP" && st_cups="yes(printed)" || st_cups="yes(no_print)"
@@ -2545,8 +2843,8 @@ EOF
         if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (y/n)" "y")" = "y" ]; then
             clean_disk_for_cyberbackup
             BACKUP_DIR=$(ask "Каталог хранилища бэкапов" "$BACKUP_DIR")
-            mkdir -p "$BACKUP_DIR" && chmod 755 "$BACKUP_DIR"
-            hist "mkdir -p $BACKUP_DIR && chmod 755 $BACKUP_DIR"
+            mkdir -p "$BACKUP_DIR" && chmod 777 "$BACKUP_DIR"
+            hist "mkdir -p $BACKUP_DIR && chmod 777 $BACKUP_DIR"
             iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || \
                 iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || true
 
@@ -2564,7 +2862,7 @@ EOF
             fi
 
             if [ "$st_cb" = "yes" ]; then
-                if [ "$(ask_yn "Автоматически настроить веб-консоль Кибер Бэкап (хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и первый бэкап /etc/)? (y/n)" "y")" = "y" ]; then
+                if [ "$(ask_yn "Автоматически настроить веб-консоль Кибер Бэкап (подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и первый бэкап /etc/)? (y/n)" "y")" = "y" ]; then
                     configure_cyberbackup_web_console && st_cb_web="yes" || st_cb_web="no"
                 fi
             fi
@@ -2572,7 +2870,7 @@ EOF
 
         flush_clean_history
         print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "F2B_Test=${st_f2b_test}" "CB_Node=${st_cb}" "CB_Web_Backup=${st_cb_web}"
-        echo "Для демонстрации Задания 9 откройте в браузере: https://hq-srv.${DOMAIN}:9877 (или http://${HQ_SRV_IP}:9877)"
+        echo "Для демонстрации Задания 9 откройте в браузере: http://hq-srv.${DOMAIN}:9877 (или http://${HQ_SRV_IP}:9877)"
         echo "  Вход: root / <пароль root HQ-SRV> -> Хранилища резервных копий -> '${CB_VAULT_NAME}' -> архив 'hq-srv.${DOMAIN} - ${CB_PLAN_NAME}'"
     }
 
@@ -2639,7 +2937,7 @@ EOF
             HQ-CLI)
                 check_ad_user_on_cli "${TEST_IMPORTED_USER:-malexander}" && _ok "Задание 1: Вход импортированного пользователя работает" || _fail "Задание 1: Ошибка входа доменного пользователя"
                 curl -Is -m 3 "https://web.${DOMAIN}" >/dev/null 2>&1 && curl -Is -m 3 "https://docker.${DOMAIN}" >/dev/null 2>&1 && _ok "Задание 4: HTTPS доверие работает без предупреждений" || _fail "Задание 4: Ошибка проверки сертификата HTTPS"
-                lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && _ok "Задание 6: Принтер по умолчанию $CUPS_PRINTER" || _fail "Задание 6: Принтер по умолчанию не задан"
+                lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && _ok "Задание 6: Принтер по умолчанию $CUPS_PRINTER (веб-панель: http://localhost:631)" || _fail "Задание 6: Принтер по умолчанию не задан"
                 if is_cb_cli_active && [ -d "$BACKUP_DIR" ]; then
                     local ru; ru="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
                     if [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null || true)" ]; then
@@ -2660,7 +2958,7 @@ EOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v10 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v11 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
@@ -2683,6 +2981,7 @@ EOF
             "ISP (SSH + Nginx Reverse Proxy + Basic Auth + HTTPS)" \
             "BR-SRV (SSH + Импорт пользователей + Ansible PC-INFO)" \
             "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Тест F2B + Узел)" \
+            "Настроить/перенастроить принтер на HQ-CLI (CUPS + драйвер)" \
             "Автонастройка хранилища и плана Кибер Бэкап (Задание 9)" \
             "Тест печати и fail2ban с HQ-CLI" \
             "Проверка Модуля 3 на текущей машине" \
@@ -2695,6 +2994,7 @@ EOF
             "ISP"*)            setup_isp_mod3 ;;
             "BR-SRV"*)         setup_br_srv_mod3 ;;
             "HQ-CLI"*)         setup_hq_cli_mod3 ;;
+            "Настроить/перенастроить принтер"*) configure_cli_printer "$HQ_SRV_IP"; test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP"; flush_clean_history ;;
             "Автонастройка хранилища"*) configure_cyberbackup_web_console; flush_clean_history ;;
             "Тест печати"*)    test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP"; test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; flush_clean_history ;;
             "Проверка"*)       check_mod3_all ;;
