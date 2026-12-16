@@ -1,9 +1,9 @@
 #!/bin/bash
 # Модуль 3 - Эксплуатация объектов сетевой инфраструктуры (ALT Linux)
-# Запуск: source <(curl -sL <URL>)  или  source mod3.sh
+# Запуск: source <(curl -sL <URL>)  или  source f.sh
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    echo "Ошибка запуска: используйте source <(curl -sL ...) или source mod3.sh"
+    echo "Ошибка запуска: используйте source <(curl -sL ...) или source f.sh"
     return 1 2>/dev/null || exit 1
 fi
 
@@ -78,7 +78,7 @@ mod3_main() {
         local tmp1 tmp2
         tmp1="$(mktemp)"
         tmp2="$(mktemp)"
-        grep -vE '^[[:space:]]*(source|\.)[[:space:]]+|^[[:space:]]*(bash|sh)[[:space:]]+|curl[[:space:]].*\|[[:space:]]*(bash|sh)|wget[[:space:]]|clck\.ru|githubusercontent|mod3\.sh|mod2\.sh|t\.sh|k\.sh' "$hist_file" > "$tmp1" 2>/dev/null || true
+        grep -vE '^[[:space:]]*(source|\.)[[:space:]]+|^[[:space:]]*(bash|sh)[[:space:]]+|curl[[:space:]].*\|[[:space:]]*(bash|sh)|wget[[:space:]]|clck\.ru|githubusercontent|mod3\.sh|mod2\.sh|f\.sh|t\.sh|k\.sh' "$hist_file" > "$tmp1" 2>/dev/null || true
         awk -v inv="$INVOCATION_CMD" -v sp="$SCRIPT_SELF_PATH" -v sn="$SCRIPT_SELF_NAME" '{
             if (inv != "" && $0 == inv) next
             if (sp != "" && index($0, sp) > 0) next
@@ -157,6 +157,39 @@ mod3_main() {
             iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
     }
 
+    upsert_hosts_entry() {
+        local ip="$1" short_h="$2" dom="$3"
+        [ -f /etc/hosts ] || return 0
+        validate_ip "$ip" || return 0
+        python3 - /etc/hosts "$ip" "$short_h" "$dom" <<'PYEOF'
+import re, sys
+
+hosts_path, ip, short_h, dom = sys.argv[1:5]
+fqdn = f"{short_h}.{dom}"
+with open(hosts_path, "r", encoding="utf-8", errors="replace") as f:
+    lines = f.readlines()
+
+new_lines = []
+pat = re.compile(rf'(^|\s)({re.escape(short_h)}|{re.escape(fqdn)})(\s|$)', re.I)
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#"):
+        parts = stripped.split()
+        if parts and parts[0].startswith("127.") and pat.search(stripped):
+            filtered = [parts[0]] + [tok for tok in parts[1:] if tok.lower() not in (short_h.lower(), fqdn.lower())]
+            if len(filtered) > 1:
+                new_lines.append(" ".join(filtered) + "\n")
+            continue
+        if pat.search(stripped):
+            continue
+    new_lines.append(line)
+
+new_lines.append(f"{ip} {fqdn} {short_h}\n")
+with open(hosts_path, "w", encoding="utf-8") as f:
+    f.writelines(new_lines)
+PYEOF
+    }
+
     ensure_cb_firewall_and_hosts() {
         if command -v iptables >/dev/null 2>&1; then
             iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true
@@ -167,24 +200,19 @@ mod3_main() {
             iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || \
                 iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || true
         fi
-        if [ -f /etc/hosts ]; then
-            grep -qE "[[:space:]]hq-srv(\.${DOMAIN})?([[:space:]]|\$)" /etc/hosts || \
-                printf '%s hq-srv.%s hq-srv\n' "$HQ_SRV_IP" "$DOMAIN" >> /etc/hosts
-            grep -qE "[[:space:]]hq-cli(\.${DOMAIN})?([[:space:]]|\$)" /etc/hosts || \
-                printf '%s hq-cli.%s hq-cli\n' "$HQ_CLI_IP" "$DOMAIN" >> /etc/hosts
-            grep -qE "[[:space:]]br-srv(\.${DOMAIN})?([[:space:]]|\$)" /etc/hosts || \
-                printf '%s br-srv.%s br-srv\n' "$BR_SRV_IP" "$DOMAIN" >> /etc/hosts
-        fi
+        upsert_hosts_entry "$HQ_SRV_IP" "hq-srv" "$DOMAIN"
+        upsert_hosts_entry "$HQ_CLI_IP" "hq-cli" "$DOMAIN"
+        upsert_hosts_entry "$BR_SRV_IP" "br-srv" "$DOMAIN"
     }
 
-    # --- Проверка пароля локально и удаленно (ALT Linux /etc/tcb + /etc/shadow) ---
+    # --- Проверка пароля локально и удаленно (ALT Linux /etc/tcb + /etc/shadow + libcrypt) ---
     verify_local_user_password() {
         local user="$1" pass="$2"
         [ -n "$pass" ] || return 1
         local pw_b64
         pw_b64="$(printf '%s' "$pass" | base64 -w0 2>/dev/null || printf '%s' "$pass" | base64 | tr -d '\n')"
         python3 - "$user" "$pw_b64" <<'PYEOF'
-import base64, crypt, os, sys
+import base64, ctypes, os, sys
 
 user = sys.argv[1]
 pw = base64.b64decode(sys.argv[2]).decode("utf-8", errors="replace")
@@ -202,12 +230,35 @@ def get_hash(u):
                 pass
     return None
 
+def check_crypt(password, salt_hash):
+    try:
+        import crypt
+        res = crypt.crypt(password, salt_hash)
+        if res is not None:
+            return res == salt_hash
+    except Exception:
+        pass
+    for libname in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
+        try:
+            lib = ctypes.CDLL(libname)
+            lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            lib.crypt.restype = ctypes.c_char_p
+            res = lib.crypt(password.encode("utf-8"), salt_hash.encode("utf-8"))
+            if res:
+                return res.decode("utf-8", errors="replace") == salt_hash
+        except Exception:
+            continue
+    return None
+
 h = get_hash(user)
 if not h:
     sys.exit(2)
 if h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*"):
     sys.exit(1)
-sys.exit(0 if crypt.crypt(pw, h) == h else 1)
+ok = check_crypt(pw, h)
+if ok is None:
+    sys.exit(2)
+sys.exit(0 if ok else 1)
 PYEOF
         local rc=$?
         [ "$rc" -eq 0 ] && return 0
@@ -224,11 +275,12 @@ PYEOF
     verify_remote_user_password() {
         local ip="$1" ssh_port="$2" ssh_user="$3" ssh_pass="$4" target_user="$5" target_pass="$6"
         [ -n "$target_pass" ] || return 1
-        local pw_b64
+        local pw_b64 ssh_pw_b64
         pw_b64="$(printf '%s' "$target_pass" | base64 -w0 2>/dev/null || printf '%s' "$target_pass" | base64 | tr -d '\n')"
+        ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
         run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
-            "sudo python3 - '${target_user}' '${pw_b64}'" <<'PYEOF'
-import base64, crypt, os, sys
+            "if sudo -n true 2>/dev/null; then sudo python3 - '${target_user}' '${pw_b64}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' python3 - '${target_user}' '${pw_b64}'; fi" <<'PYEOF'
+import base64, ctypes, os, sys
 
 user = sys.argv[1]
 pw = base64.b64decode(sys.argv[2]).decode("utf-8", errors="replace")
@@ -246,10 +298,31 @@ def get_hash(u):
                 pass
     return None
 
+def check_crypt(password, salt_hash):
+    try:
+        import crypt
+        res = crypt.crypt(password, salt_hash)
+        if res is not None:
+            return res == salt_hash
+    except Exception:
+        pass
+    for libname in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
+        try:
+            lib = ctypes.CDLL(libname)
+            lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            lib.crypt.restype = ctypes.c_char_p
+            res = lib.crypt(password.encode("utf-8"), salt_hash.encode("utf-8"))
+            if res:
+                return res.decode("utf-8", errors="replace") == salt_hash
+        except Exception:
+            continue
+    return None
+
 h = get_hash(user)
 if not h or h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*"):
     sys.exit(1)
-sys.exit(0 if crypt.crypt(pw, h) == h else 1)
+ok = check_crypt(pw, h)
+sys.exit(0 if ok else 1)
 PYEOF
         local rc=$?
         [ "$rc" -eq 0 ] && return 0
@@ -424,8 +497,8 @@ PYEOF
 
     resolve_host_ip() {
         local res=""
-        res="$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}')"
-        [ -z "$res" ] && res="$(getent ahostsv4 "${1}.${DOMAIN}" 2>/dev/null | awk '{print $1; exit}')"
+        res="$(getent ahostsv4 "$1" 2>/dev/null | awk '$1 !~ /^127\./ {print $1; exit}')"
+        [ -z "$res" ] && res="$(getent ahostsv4 "${1}.${DOMAIN}" 2>/dev/null | awk '$1 !~ /^127\./ {print $1; exit}')"
         [ -n "$res" ] && validate_ip "$res" && echo "$res" || echo "$2"
     }
 
@@ -573,14 +646,13 @@ PYEOF
         touch "${u_home}/.ssh/authorized_keys" && chmod 600 "${u_home}/.ssh/authorized_keys"
         chown -R "${ssh_user}:${ssh_user}" "${u_home}/.ssh" 2>/dev/null || true
 
-        if [ "$role" != "HQ-CLI" ]; then
-            getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$ssh_user" >/dev/null 2>&1 || true
-            cat > "/etc/sudoers.d/90-${ssh_user}-nopasswd" <<EOF
+        getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$ssh_user" >/dev/null 2>&1 || true
+        mkdir -p /etc/sudoers.d
+        cat > "/etc/sudoers.d/90-${ssh_user}-nopasswd" <<EOF
 Defaults:${ssh_user} !requiretty
 ${ssh_user} ALL=(ALL) NOPASSWD: ALL
 EOF
-            chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
-        fi
+        chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
 
         local sshd_cfg="/etc/openssh/sshd_config"
         [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
@@ -632,8 +704,15 @@ import csv, re, subprocess, sys
 
 csv_path, domain = sys.argv[1], sys.argv[2]
 
-with open(csv_path, 'r', encoding='utf-8-sig', errors='replace') as f:
-    raw_lines = [line for line in f if line.strip()]
+with open(csv_path, 'rb') as fb:
+    raw_bytes = fb.read()
+
+try:
+    text = raw_bytes.decode('utf-8-sig')
+except UnicodeDecodeError:
+    text = raw_bytes.decode('cp1251', errors='replace')
+
+raw_lines = [line for line in text.splitlines() if line.strip()]
 
 if not raw_lines:
     print("[ERR] CSV пуст", flush=True)
@@ -767,6 +846,7 @@ PYEOF
 
             local found_csv="" found_sh=""
             found_csv="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
+            [ -z "$found_csv" ] && found_csv="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname '*user*.csv' 2>/dev/null | head -n 1 || true)"
             found_sh="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
 
             if [ -z "$found_csv" ]; then
@@ -999,9 +1079,7 @@ EOF
         ensure_cb_firewall_and_hosts
         systemctl daemon-reload 2>/dev/null || true
         for u in acronis_asm.service acronis_ams.service acronis_mms.service acronis_web.service acronis_asn.service; do
-            systemctl list-unit-files "$u" >/dev/null 2>&1 && {
-                systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
-            }
+            systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
         done
         while read -r u; do
             [ -n "$u" ] || continue
@@ -1280,7 +1358,7 @@ fi
 
 systemctl daemon-reload 2>/dev/null || true
 for u in acronis_asm.service acronis_ams.service acronis_mms.service acronis_web.service; do
-    systemctl list-unit-files "$u" >/dev/null 2>&1 && systemctl restart "$u" 2>/dev/null || true
+    systemctl is-active --quiet "$u" 2>/dev/null || systemctl restart "$u" 2>/dev/null || true
 done
 for init_s in /etc/rc.d/init.d/*acronis* /etc/rc.d/init.d/*cyber* /etc/init.d/*acronis* /etc/init.d/*cyber*; do
     [ -x "$init_s" ] || continue
@@ -1288,7 +1366,6 @@ for init_s in /etc/rc.d/init.d/*acronis* /etc/rc.d/init.d/*cyber* /etc/init.d/*a
 done
 REMPAM
 
-            # Ждем пока HQ-SRV:9877 перестанет отдавать HTTP 503 и начнет отдавать 401/200!
             if ! wait_cb_api_ready "$HQ_SRV_IP" 45; then
                 err "Сервер управления на ${HQ_SRV_IP}:9877 по-прежнему недоступен или возвращает 503. Проверьте службы на HQ-SRV."
                 command rm -rf "$cb_tmp" 2>/dev/null || true
@@ -1315,7 +1392,6 @@ REMPAM
             "$inst" "${reg_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
 
-            # Если авторегистрация в момент установки не сработала — ставим пакеты локально и регистрируем через RegisterAgent
             if ! is_cb_cli_active; then
                 warn "Пробую локальную установку компонентов (${comp_ids}) с последующей регистрацией через RegisterAgent..."
                 local -a local_args=("${cb_args[@]}")
@@ -1330,6 +1406,8 @@ REMPAM
             local reg_tool=""
             reg_tool="$(find /usr/lib /opt -maxdepth 5 -type f -name 'RegisterAgent' 2>/dev/null | head -n 1 || true)"
             if [ -n "$reg_tool" ] && [ -x "$reg_tool" ]; then
+                "$reg_tool" -o register -t cloud -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
+                "$reg_tool" -o register -t cloud -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
                 "$reg_tool" -o register -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
                 "$reg_tool" -o register -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
             fi
@@ -1378,17 +1456,11 @@ REMPAM
         srv_pw_b64="$(printf '%s' "$srv_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$srv_root_pass" | base64 | tr -d '\n')"
         cli_pw_b64="$(printf '%s' "$cli_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$cli_root_pass" | base64 | tr -d '\n')"
         adm_pw_b64="$(printf '%s' "$CB_PASS" | base64 -w0 2>/dev/null || printf '%s' "$CB_PASS" | base64 | tr -d '\n')"
-        v_path="${BACKUP_DIR%/}/"
+        v_path="${BACKUP_DIR%/}"
+        [ -z "$v_path" ] && v_path="/backup"
 
-        local py_cmd="python3 -u - '${srv_pw_b64}' '${cli_pw_b64}' '${DOMAIN}' '${v_path}' '${CB_VAULT_NAME}' '${CB_PLAN_NAME}' '${CB_BACKUP_SRC}' '${CB_UNIT}' '${CB_ADMIN}' '${adm_pw_b64}'"
-        local rc=0
-
-        if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
-            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
-            start_cb_installed_units
-            wait_cb_api_ready "127.0.0.1" 45 || true
-            info "Настраиваю подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
-            eval "$py_cmd" <<'PYEOF'
+        local cb_py_script
+        read -r -d '' cb_py_script <<'PYEOF' || true
 import base64
 import http.cookiejar
 import json
@@ -1405,7 +1477,7 @@ import urllib.request
 srv_pass = base64.b64decode(sys.argv[1]).decode("utf-8")
 cli_pass = base64.b64decode(sys.argv[2]).decode("utf-8")
 domain = sys.argv[3]
-vault_path = sys.argv[4]
+vault_path = sys.argv[4].rstrip("/") or "/backup"
 vault_name = sys.argv[5]
 plan_name = sys.argv[6]
 backup_source = sys.argv[7]
@@ -1588,13 +1660,15 @@ for attempt in range(1, 8):
         "/api/vault_manager/v1/storage_nodes",
         "/api/vault_manager/v2/storage_nodes",
         "/api/resource_management/v4/resources?type=storage_node",
-        "/api/resource_management/v1/resources",
+        "/api/resource_management/v1/resources?type=storage_node",
     ):
         st, res = cb.req("GET", ep)
         if st == 200:
             for item in extract_items(res):
                 blob = json.dumps(item, ensure_ascii=False).lower()
                 if "hq-cli" in blob:
+                    if "resource_management" in ep and "storage_node" not in str(item.get("type", "")).lower():
+                        continue
                     sn_id = item.get("id") or item.get("uuid") or item.get("node_id")
                     sn_addr = item.get("address") or item.get("hostname") or item.get("name") or hq_cli_fqdn
                     if sn_id:
@@ -1638,7 +1712,17 @@ else:
                 "address": sn_addr,
                 "path": vault_path,
                 "credentials": {"username": "root", "password": cli_pass},
-                "deduplication": False,
+                "deduplication": {"enabled": False},
+            },
+        ),
+        (
+            "/api/vault_manager/v1/vaults",
+            {
+                "name": vault_name,
+                "type": "storage_node",
+                "storage_node_id": sn_id,
+                "path": vault_path,
+                "credentials": {"username": "root", "password": cli_pass},
             },
         ),
         (
@@ -1652,7 +1736,6 @@ else:
                     "path": vault_path,
                     "credentials": {"username": "root", "password": cli_pass},
                 },
-                "deduplication": False,
             },
         ),
         (
@@ -1667,7 +1750,7 @@ else:
             },
         ),
     ]
-    last_err = None
+    vault_errs = []
     for ep, payload in vault_payloads:
         clean_payload = {k: v for k, v in payload.items() if v is not None}
         st, res = cb.req("POST", ep, data=clean_payload)
@@ -1680,20 +1763,33 @@ else:
                         vault_id = v.get("id") or v.get("uuid")
             if vault_id:
                 break
-        last_err = (st, res)
+        vault_errs.append((ep, st, res))
 
     if not vault_id and os.path.exists("/usr/sbin/acrocmd"):
         rc_v, out_v = run_cmd([
             "/usr/sbin/acrocmd", "create", "vault",
+            "--service=ams", "--host=127.0.0.1",
+            f"--credentials=root,{srv_pass}",
             f"--name={vault_name}",
             f"--loc=bsp://{sn_addr}/{vault_name}",
-            "--credentials=root," + cli_pass,
+            f"--path={vault_path}",
+            f"--vault_credentials=root,{cli_pass}",
         ])
+        if rc_v != 0:
+            rc_v, out_v = run_cmd([
+                "/usr/sbin/acrocmd", "create", "vault",
+                f"--name={vault_name}",
+                f"--loc=bsp://{sn_addr}/{vault_name}",
+                f"--path={vault_path}",
+                f"--credentials=root,{cli_pass}",
+            ])
         if rc_v == 0:
             vault_id = vault_name
+        else:
+            vault_errs.append(("acrocmd", rc_v, out_v.strip()))
 
     if not vault_id:
-        print(f"[ERR] Не удалось создать хранилище '{vault_name}': {last_err}", flush=True)
+        print(f"[ERR] Не удалось создать хранилище '{vault_name}': {vault_errs}", flush=True)
         sys.exit(1)
     print(f"[ OK ] Хранилище '{vault_name}' ({vault_path} на {sn_addr}) создано (id={vault_id}).", flush=True)
 
@@ -1750,15 +1846,27 @@ else:
                     "credentials": {"username": "root", "password": cli_pass},
                 },
                 "schedule": {
-                    "type": "weekly_full_daily_incremental",
-                    "days": ["mon", "tue", "wed", "thu", "fri"],
+                    "type": "daily",
                     "time": "23:00:00",
                 },
-                "retention": {
-                    "rules": [
-                        {"type": "weekly", "max_age": {"value": 4, "unit": "weeks"}},
-                        {"type": "daily", "max_age": {"value": 7, "unit": "days"}},
-                    ]
+            }
+        ],
+    }
+    plan_v4_minimal = {
+        "name": plan_name,
+        "enabled": True,
+        "context": {"items": [srv_res_id]},
+        "policy": [
+            {
+                "type": "backup",
+                "enabled": True,
+                "source": {
+                    "type": "files",
+                    "include": [backup_source],
+                },
+                "target": {
+                    "url": f"bsp://{sn_addr}/{vault_name}",
+                    "credentials": {"username": "root", "password": cli_pass},
                 },
             }
         ],
@@ -1778,9 +1886,10 @@ else:
             },
         },
     }
-    last_err = None
+    plan_errs = []
     for ep, payload in (
         ("/api/policy_management/v4/policies", plan_v4),
+        ("/api/policy_management/v4/policies", plan_v4_minimal),
         ("/api/policy_management/v2/policies", plan_v2),
     ):
         st, res = cb.req("POST", ep, data=payload)
@@ -1793,22 +1902,26 @@ else:
                         plan_id = p.get("id") or p.get("uuid")
             if plan_id:
                 break
-        last_err = (st, res)
+        plan_errs.append((ep, st, res))
 
     if not plan_id and os.path.exists("/usr/sbin/acrocmd"):
         rc_p, out_p = run_cmd([
             "/usr/sbin/acrocmd", "create", "plan",
+            "--service=ams", "--host=127.0.0.1",
+            f"--credentials=root,{srv_pass}",
             f"--name={plan_name}",
-            "--backup_files",
             f"--include={backup_source}",
             f"--loc=bsp://{sn_addr}/{vault_name}",
-            "--credentials=root," + cli_pass,
+            f"--vault_credentials=root,{cli_pass}",
+            "--arc=etc_backup_hq_srv",
         ])
         if rc_p == 0:
             plan_id = plan_name
+        else:
+            plan_errs.append(("acrocmd", rc_p, out_p.strip()))
 
     if not plan_id:
-        print(f"[ERR] Не удалось создать план '{plan_name}': {last_err}", flush=True)
+        print(f"[ERR] Не удалось создать план '{plan_name}': {plan_errs}", flush=True)
         sys.exit(1)
     print(f"[ OK ] План защиты '{plan_name}' создан (id={plan_id}).", flush=True)
 
@@ -1828,14 +1941,24 @@ for run_ep in (
         break
 
 if not started and os.path.exists("/usr/sbin/acrocmd"):
-    rc, out = run_cmd(["/usr/sbin/acrocmd", "list", "plans", "--output=raw"])
+    rc, out = run_cmd(["/usr/sbin/acrocmd", "list", "plans", "--service=ams", "--host=127.0.0.1", f"--credentials=root,{srv_pass}", "--output=raw"])
     for line in out.splitlines():
         if plan_name in line:
             m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", line)
             if m:
-                run_cmd(["/usr/sbin/acrocmd", "run", "plan", f"--id={m.group(1)}"])
+                run_cmd(["/usr/sbin/acrocmd", "run", "plan", "--service=ams", "--host=127.0.0.1", f"--credentials=root,{srv_pass}", f"--id={m.group(1)}"])
                 started = True
                 break
+    if not started:
+        rc_b, _ = run_cmd([
+            "/usr/sbin/acrocmd", "backup", "file",
+            f"--include={backup_source}",
+            f"--loc=bsp://{sn_addr}/{vault_name}",
+            f"--credentials=root,{cli_pass}",
+            "--arc=etc_backup_hq_srv",
+        ])
+        if rc_b == 0:
+            started = True
 
 if not started:
     print("[WARN] Автозапуск плана через API не подтвержден - проверьте веб-консоль.", flush=True)
@@ -1852,6 +1975,16 @@ for sec in range(1, 31):
 
 print("[INFO] Задача копирования отправлена в очередь (проверьте каталог хранилища).", flush=True)
 PYEOF
+
+        local py_cmd="python3 -u - '${srv_pw_b64}' '${cli_pw_b64}' '${DOMAIN}' '${v_path}' '${CB_VAULT_NAME}' '${CB_PLAN_NAME}' '${CB_BACKUP_SRC}' '${CB_UNIT}' '${CB_ADMIN}' '${adm_pw_b64}'"
+        local rc=0
+
+        if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
+            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
+            start_cb_installed_units
+            wait_cb_api_ready "127.0.0.1" 45 || true
+            info "Настраиваю подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
+            eval "$py_cmd" <<< "$cb_py_script"
             rc=$?
             if [ "$rc" -eq 0 ]; then
                 sleep 2
@@ -1868,470 +2001,7 @@ PYEOF
             USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
             info "Передаю конфигурацию веб-консоли на HQ-SRV (${HQ_SRV_IP}) через sshpass..."
             run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
-                "sudo ${py_cmd}" <<'PYEOF'
-import base64
-import http.cookiejar
-import json
-import os
-import re
-import ssl
-import subprocess
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-
-srv_pass = base64.b64decode(sys.argv[1]).decode("utf-8")
-cli_pass = base64.b64decode(sys.argv[2]).decode("utf-8")
-domain = sys.argv[3]
-vault_path = sys.argv[4]
-vault_name = sys.argv[5]
-plan_name = sys.argv[6]
-backup_source = sys.argv[7]
-unit_name = sys.argv[8]
-admin_user = sys.argv[9]
-admin_pass = base64.b64decode(sys.argv[10]).decode("utf-8")
-
-hq_srv_fqdn = f"hq-srv.{domain}"
-hq_cli_fqdn = f"hq-cli.{domain}"
-
-
-class CBClient:
-    def __init__(self, url: str):
-        self.base_url = url.rstrip("/")
-        self.ctx = ssl._create_unverified_context()
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=self.ctx),
-            urllib.request.HTTPHandler(),
-            urllib.request.HTTPCookieProcessor(self.jar),
-        )
-        self.token = None
-
-    def req(self, method: str, path: str, data=None, form: bool = False, extra_headers=None):
-        url = path if path.startswith("http") else f"{self.base_url}{path}"
-        headers = {
-            "Accept": "application/json",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        for c in self.jar:
-            if "XSRF" in c.name.upper() or "CSRF" in c.name.upper():
-                headers["X-XSRF-TOKEN"] = urllib.parse.unquote(c.value)
-        if extra_headers:
-            headers.update(extra_headers)
-
-        body = None
-        if data is not None:
-            if form:
-                headers["Content-Type"] = "application/x-www-form-urlencoded"
-                body = urllib.parse.urlencode(data).encode("utf-8")
-            else:
-                headers["Content-Type"] = "application/json"
-                body = json.dumps(data).encode("utf-8")
-
-        request = urllib.request.Request(url, data=body, headers=headers, method=method)
-        try:
-            with self.opener.open(request, timeout=20) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                if not raw.strip():
-                    return resp.status, {}
-                try:
-                    return resp.status, json.loads(raw)
-                except json.JSONDecodeError:
-                    return resp.status, {"raw": raw}
-        except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", errors="replace")
-            try:
-                return e.code, json.loads(raw)
-            except Exception:
-                return e.code, {"error": raw}
-        except Exception as e:
-            return 0, {"error": str(e)}
-
-    def wait_backend(self, timeout_sec: int = 40) -> bool:
-        deadline = time.time() + timeout_sec
-        while time.time() < deadline:
-            st, _ = self.req("GET", "/api/account_server/v2/users/me")
-            if st in (200, 401, 403, 405):
-                return True
-            time.sleep(2)
-        return False
-
-    def login(self, username: str, password: str):
-        self.req("GET", "/")
-        last_diag = None
-        for ep in ("/api/account_server/v2/idp/token", "/idp/token", "/api/2/idp/token"):
-            st, res = self.req(
-                "POST",
-                ep,
-                data={"grant_type": "password", "username": username, "password": password},
-                form=True,
-            )
-            if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
-                self.token = res["access_token"]
-                return True, f"token via {ep}"
-            last_diag = (ep, st, res)
-
-        st, res = self.req(
-            "POST",
-            "/api/account_server/v1/login",
-            data={"username": username, "password": password},
-            form=False,
-        )
-        if st in (200, 201, 204):
-            if isinstance(res, dict) and res.get("access_token"):
-                self.token = res["access_token"]
-            return True, "session via /api/account_server/v1/login"
-        last_diag = ("/api/account_server/v1/login", st, res)
-
-        basic = base64.b64encode(f"{username}:{password}".encode()).decode()
-        st, res = self.req(
-            "GET",
-            "/api/account_server/v2/users/me",
-            extra_headers={"Authorization": f"Basic {basic}"},
-        )
-        if st == 200:
-            self.token = None
-            self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
-            return True, "Basic Auth"
-        return False, last_diag
-
-
-def extract_items(payload):
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks", "tenants"):
-            if isinstance(payload.get(k), list):
-                return payload[k]
-    return []
-
-
-def run_cmd(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return p.returncode, p.stdout
-
-
-cb = None
-active_url = None
-diag_log = []
-for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
-    client = CBClient(cand_url)
-    if not client.wait_backend(timeout_sec=35):
-        diag_log.append(f"{cand_url}: бэкенд acronis_asm/ams не ответил (503/таймаут)")
-        continue
-    for u, pw in (("root", srv_pass), (admin_user, admin_pass)):
-        ok, info_msg = client.login(u, pw)
-        if ok:
-            cb = client
-            active_url = cand_url
-            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}' ({info_msg}).", flush=True)
-            break
-        diag_log.append(f"{cand_url} [{u}]: {info_msg}")
-    if cb:
-        break
-
-if not cb:
-    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877):", flush=True)
-    for d in diag_log:
-        print(f"  - {d}", flush=True)
-    sys.exit(1)
-
-st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
-if st_t == 200:
-    tenants = extract_items(res_t)
-    root_tid = None
-    unit_tid = None
-    for t in tenants:
-        if t.get("name") == unit_name:
-            unit_tid = t.get("id")
-        if t.get("parent_id") in (None, "", "00000000-0000-0000-0000-000000000000"):
-            root_tid = t.get("id")
-    if not unit_tid and root_tid:
-        st_c, res_c = cb.req(
-            "POST",
-            "/api/account_server/v2/tenants",
-            data={"name": unit_name, "parent_id": root_tid, "kind": "unit", "enabled": True},
-        )
-        if st_c in (200, 201):
-            unit_tid = res_c.get("id")
-            print(f"[ OK ] Подразделение '{unit_name}' создано (id={unit_tid}).", flush=True)
-
-sn_id = None
-sn_addr = hq_cli_fqdn
-for attempt in range(1, 8):
-    for ep in (
-        "/api/vault_manager/v1/storage_nodes",
-        "/api/vault_manager/v2/storage_nodes",
-        "/api/resource_management/v4/resources?type=storage_node",
-        "/api/resource_management/v1/resources",
-    ):
-        st, res = cb.req("GET", ep)
-        if st == 200:
-            for item in extract_items(res):
-                blob = json.dumps(item, ensure_ascii=False).lower()
-                if "hq-cli" in blob:
-                    sn_id = item.get("id") or item.get("uuid") or item.get("node_id")
-                    sn_addr = item.get("address") or item.get("hostname") or item.get("name") or hq_cli_fqdn
-                    if sn_id:
-                        break
-        if sn_id:
-            break
-    if sn_id:
-        break
-    if attempt == 2:
-        cb.req(
-            "POST",
-            "/api/vault_manager/v1/storage_nodes",
-            data={"address": hq_cli_fqdn, "credentials": {"username": "root", "password": cli_pass}},
-        )
-    if attempt < 7:
-        time.sleep(2)
-
-print(f"[INFO] Узел хранения: {sn_addr} (id={sn_id or 'по имени'})", flush=True)
-
-vault_id = None
-for v_ep in ("/api/vault_manager/v1/vaults", "/api/vault_manager/v2/vaults"):
-    st, res = cb.req("GET", v_ep)
-    if st == 200:
-        for v in extract_items(res):
-            if v.get("name") == vault_name:
-                vault_id = v.get("id") or v.get("uuid")
-                break
-    if vault_id:
-        break
-
-if vault_id:
-    print(f"[ OK ] Хранилище '{vault_name}' уже существует (id={vault_id}).", flush=True)
-else:
-    vault_payloads = [
-        (
-            "/api/vault_manager/v1/vaults",
-            {
-                "name": vault_name,
-                "type": "storage_node",
-                "storage_node_id": sn_id,
-                "address": sn_addr,
-                "path": vault_path,
-                "credentials": {"username": "root", "password": cli_pass},
-                "deduplication": False,
-            },
-        ),
-        (
-            "/api/vault_manager/v1/vaults",
-            {
-                "name": vault_name,
-                "location": {
-                    "type": "storage_node",
-                    "storage_node_id": sn_id,
-                    "address": sn_addr,
-                    "path": vault_path,
-                    "credentials": {"username": "root", "password": cli_pass},
-                },
-                "deduplication": False,
-            },
-        ),
-        (
-            "/api/vault_manager/v2/vaults",
-            {
-                "name": vault_name,
-                "type": "storage_node",
-                "url": f"bsp://{sn_addr}/{vault_name}",
-                "path": vault_path,
-                "storage_node_id": sn_id,
-                "credentials": {"username": "root", "password": cli_pass},
-            },
-        ),
-    ]
-    last_err = None
-    for ep, payload in vault_payloads:
-        clean_payload = {k: v for k, v in payload.items() if v is not None}
-        st, res = cb.req("POST", ep, data=clean_payload)
-        if st in (200, 201, 202):
-            vault_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
-            if not vault_id:
-                _, vlist = cb.req("GET", ep)
-                for v in extract_items(vlist):
-                    if v.get("name") == vault_name:
-                        vault_id = v.get("id") or v.get("uuid")
-            if vault_id:
-                break
-        last_err = (st, res)
-
-    if not vault_id and os.path.exists("/usr/sbin/acrocmd"):
-        rc_v, out_v = run_cmd([
-            "/usr/sbin/acrocmd", "create", "vault",
-            f"--name={vault_name}",
-            f"--loc=bsp://{sn_addr}/{vault_name}",
-            "--credentials=root," + cli_pass,
-        ])
-        if rc_v == 0:
-            vault_id = vault_name
-
-    if not vault_id:
-        print(f"[ERR] Не удалось создать хранилище '{vault_name}': {last_err}", flush=True)
-        sys.exit(1)
-    print(f"[ OK ] Хранилище '{vault_name}' ({vault_path} на {sn_addr}) создано (id={vault_id}).", flush=True)
-
-srv_res_id = None
-for r_ep in (
-    "/api/resource_management/v4/resources",
-    "/api/resource_management/v1/resources",
-):
-    st, res = cb.req("GET", r_ep)
-    if st == 200:
-        for item in extract_items(res):
-            blob = json.dumps(item, ensure_ascii=False).lower()
-            if "hq-srv" in blob and "storage_node" not in str(item.get("type", "")).lower():
-                srv_res_id = item.get("id") or item.get("resource_id")
-                if srv_res_id:
-                    break
-    if srv_res_id:
-        break
-
-if not srv_res_id:
-    print("[ERR] Машина с агентом hq-srv не найдена в списке устройств.", flush=True)
-    sys.exit(1)
-print(f"[INFO] Целевая машина: {hq_srv_fqdn} (resource_id={srv_res_id})", flush=True)
-
-plan_id = None
-for p_ep in ("/api/policy_management/v4/policies", "/api/policy_management/v2/policies"):
-    st, res = cb.req("GET", p_ep)
-    if st == 200:
-        for p in extract_items(res):
-            if p.get("name") == plan_name:
-                plan_id = p.get("id") or p.get("uuid")
-                break
-    if plan_id:
-        break
-
-if plan_id:
-    print(f"[ OK ] План защиты '{plan_name}' уже существует (id={plan_id}).", flush=True)
-else:
-    plan_v4 = {
-        "name": plan_name,
-        "enabled": True,
-        "context": {"items": [srv_res_id]},
-        "policy": [
-            {
-                "type": "backup",
-                "enabled": True,
-                "source": {
-                    "type": "files",
-                    "include": [backup_source],
-                },
-                "target": {
-                    "vault_id": vault_id,
-                    "url": f"bsp://{sn_addr}/{vault_name}",
-                    "credentials": {"username": "root", "password": cli_pass},
-                },
-                "schedule": {
-                    "type": "weekly_full_daily_incremental",
-                    "days": ["mon", "tue", "wed", "thu", "fri"],
-                    "time": "23:00:00",
-                },
-                "retention": {
-                    "rules": [
-                        {"type": "weekly", "max_age": {"value": 4, "unit": "weeks"}},
-                        {"type": "daily", "max_age": {"value": 7, "unit": "days"}},
-                    ]
-                },
-            }
-        ],
-    }
-    plan_v2 = {
-        "name": plan_name,
-        "type": "protection",
-        "enabled": True,
-        "subject": {"resources": [srv_res_id]},
-        "backup": {
-            "enabled": True,
-            "source": {"type": "files", "items": [backup_source]},
-            "destination": {
-                "vault_id": vault_id,
-                "location": f"bsp://{sn_addr}/{vault_name}",
-                "credentials": {"username": "root", "password": cli_pass},
-            },
-        },
-    }
-    last_err = None
-    for ep, payload in (
-        ("/api/policy_management/v4/policies", plan_v4),
-        ("/api/policy_management/v2/policies", plan_v2),
-    ):
-        st, res = cb.req("POST", ep, data=payload)
-        if st in (200, 201, 202):
-            plan_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
-            if not plan_id:
-                _, plist = cb.req("GET", ep)
-                for p in extract_items(plist):
-                    if p.get("name") == plan_name:
-                        plan_id = p.get("id") or p.get("uuid")
-            if plan_id:
-                break
-        last_err = (st, res)
-
-    if not plan_id and os.path.exists("/usr/sbin/acrocmd"):
-        rc_p, out_p = run_cmd([
-            "/usr/sbin/acrocmd", "create", "plan",
-            f"--name={plan_name}",
-            "--backup_files",
-            f"--include={backup_source}",
-            f"--loc=bsp://{sn_addr}/{vault_name}",
-            "--credentials=root," + cli_pass,
-        ])
-        if rc_p == 0:
-            plan_id = plan_name
-
-    if not plan_id:
-        print(f"[ERR] Не удалось создать план '{plan_name}': {last_err}", flush=True)
-        sys.exit(1)
-    print(f"[ OK ] План защиты '{plan_name}' создан (id={plan_id}).", flush=True)
-
-print(f"[INFO] Запускаю резервное копирование по плану '{plan_name}'...", flush=True)
-started = False
-for run_ep in (
-    f"/api/policy_management/v4/policies/{plan_id}/run",
-    f"/api/policy_management/v2/policies/{plan_id}/run",
-):
-    st, _ = cb.req("POST", run_ep, data={})
-    if st in (200, 201, 202, 204):
-        started = True
-        break
-    st, _ = cb.req("PUT", run_ep, data={})
-    if st in (200, 201, 202, 204):
-        started = True
-        break
-
-if not started and os.path.exists("/usr/sbin/acrocmd"):
-    rc, out = run_cmd(["/usr/sbin/acrocmd", "list", "plans", "--output=raw"])
-    for line in out.splitlines():
-        if plan_name in line:
-            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", line)
-            if m:
-                run_cmd(["/usr/sbin/acrocmd", "run", "plan", f"--id={m.group(1)}"])
-                started = True
-                break
-
-if not started:
-    print("[WARN] Автозапуск плана через API не подтвержден - проверьте веб-консоль.", flush=True)
-    sys.exit(0)
-
-for sec in range(1, 31):
-    time.sleep(2)
-    st, res = cb.req("GET", f"/api/vault_manager/v1/vaults/{vault_id}/archives")
-    if st == 200 and extract_items(res):
-        print(f"[ OK ] Резервная копия создана и отображается в хранилище '{vault_name}'!", flush=True)
-        sys.exit(0)
-    if sec % 5 == 0:
-        print(f"  ... ожидание завершения копирования {backup_source} ({sec * 2} сек)", flush=True)
-
-print("[INFO] Задача копирования отправлена в очередь (проверьте каталог хранилища).", flush=True)
-PYEOF
+                "sudo ${py_cmd}" <<< "$cb_py_script"
             rc=$?
             if [ "$rc" -eq 0 ] && [ -d "$BACKUP_DIR" ]; then
                 sleep 2
@@ -2388,6 +2058,7 @@ EOF
 
         command cp -f "${CA_DIR}/ca.crt" /tmp/au-team-ca.crt && chmod 644 /tmp/au-team-ca.crt
         [ -d /var/www/html ] && { command cp -f "${CA_DIR}/ca.crt" /var/www/html/au-team-ca.crt && chmod 644 /var/www/html/au-team-ca.crt; }
+        [ -d /var/www/apache2/html ] && { command cp -f "${CA_DIR}/ca.crt" /var/www/apache2/html/au-team-ca.crt && chmod 644 /var/www/apache2/html/au-team-ca.crt; }
         mkdir -p /etc/pki/ca-trust/source/anchors
         command cp -f "${CA_DIR}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt && chmod 644 /etc/pki/ca-trust/source/anchors/au-team-ca.crt
         update-ca-trust 2>/dev/null || true
@@ -2586,13 +2257,21 @@ PYEOF
                 iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
         }
 
-        local b_cfg=""
+        local b_cfg="" use_file_log=0
         if [ -f /var/log/auth/all ]; then
             systemctl is-active --quiet syslog-ng 2>/dev/null || systemctl start syslog-ng 2>/dev/null || true
+            if systemctl is-active --quiet syslog-ng 2>/dev/null; then
+                logger -p authpriv.info "f2b_probe_$$" 2>/dev/null || true
+                sleep 1
+                grep -q "f2b_probe_$$" /var/log/auth/all 2>/dev/null && use_file_log=1
+            fi
+        fi
+
+        if [ "$use_file_log" -eq 1 ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/auth/all'
-        elif [ -f /var/log/auth.log ]; then
+        elif [ -f /var/log/auth.log ] && [ -s /var/log/auth.log ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/auth.log'
-        elif [ -f /var/log/secure ]; then
+        elif [ -f /var/log/secure ] && [ -s /var/log/secure ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/secure'
         else
             b_cfg=$'backend = systemd\njournalmatch = _COMM=sshd'
@@ -2707,12 +2386,12 @@ EOF
 
         local cand
         for cand in "http://${HQ_RTR_EXT_IP}:8080" "http://${HQ_SRV_IP}:80" "http://172.16.1.2:8080" "http://172.16.30.2:8080"; do
-            if curl -fsS -m 2 "$cand" >/dev/null 2>&1; then
+            if curl -sS -o /dev/null -m 2 "$cand" 2>/dev/null; then
                 WEB_BACKEND_URL="$cand"; break
             fi
         done
         for cand in "http://${BR_RTR_EXT_IP}:8080" "http://${BR_SRV_IP}:8080" "http://172.16.2.2:8080" "http://172.16.40.2:8080"; do
-            if curl -fsS -m 2 "$cand" >/dev/null 2>&1; then
+            if curl -sS -o /dev/null -m 2 "$cand" 2>/dev/null; then
                 DOCKER_BACKEND_URL="$cand"; break
             fi
         done
@@ -2720,8 +2399,8 @@ EOF
         WEB_BACKEND_URL=$(ask "Backend URL для web.${DOMAIN}" "$WEB_BACKEND_URL")
         DOCKER_BACKEND_URL=$(ask "Backend URL для docker.${DOMAIN}" "$DOCKER_BACKEND_URL")
 
-        curl -fsS -m 2 "$WEB_BACKEND_URL" >/dev/null 2>&1 || warn "Бэкенд ${WEB_BACKEND_URL} сейчас не отвечает (проверьте Apache на HQ-SRV и DNAT :8080 на HQ-RTR, иначе будет 502)!"
-        curl -fsS -m 2 "$DOCKER_BACKEND_URL" >/dev/null 2>&1 || warn "Бэкенд ${DOCKER_BACKEND_URL} сейчас не отвечает (проверьте Docker на BR-SRV и DNAT :8080 на BR-RTR, иначе будет 502)!"
+        curl -sS -o /dev/null -m 2 "$WEB_BACKEND_URL" 2>/dev/null || warn "Бэкенд ${WEB_BACKEND_URL} сейчас не отвечает (проверьте Apache на HQ-SRV и DNAT :8080 на HQ-RTR, иначе будет 502)!"
+        curl -sS -o /dev/null -m 2 "$DOCKER_BACKEND_URL" 2>/dev/null || warn "Бэкенд ${DOCKER_BACKEND_URL} сейчас не отвечает (проверьте Docker на BR-SRV и DNAT :8080 на BR-RTR, иначе будет 502)!"
 
         apt_install nginx openssl apache2-htpasswd sshpass || apt_install nginx openssl sshpass || return 1
 
@@ -2803,6 +2482,9 @@ server {
 
     location / {
         proxy_pass ${DOCKER_BACKEND_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -2826,6 +2508,9 @@ PYEOF
             ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/conf.d/proxy.conf
         fi
         hist "nano /etc/nginx/sites-available.d/proxy.conf"
+
+        ensure_iptables_tcp_accept 80
+        ensure_iptables_tcp_accept 443
 
         if nginx -t; then
             systemctl enable --now nginx >/dev/null 2>&1 || true
@@ -2866,8 +2551,8 @@ PYEOF
         systemctl restart cups
         sleep 1
 
-        local cli_model="" cli_ppd=""
-        cli_model="$(lpinfo -m 2>/dev/null | grep -iE 'everywhere|generic.*postscript|generic.*pdf|drv:///sample\.drv/generic\.ppd' | head -n 1 | awk '{print $1}' || true)"
+        local cli_model="" cli_ppd="" added=0
+        cli_model="$(lpinfo -m 2>/dev/null | grep -viE '^everywhere([[:space:]]|$)' | grep -iE 'generic.*postscript|generic.*pdf|drv:///sample\.drv/generic\.ppd|cups-pdf' | head -n 1 | awk '{print $1}' || true)"
         [ -z "$cli_model" ] && cli_ppd="$(find /usr/share/cups -iname '*generic*pdf*.ppd*' -o -iname '*cups-pdf*.ppd*' -o -iname '*postscript*.ppd*' 2>/dev/null | head -n 1 || true)"
 
         lpadmin -x "$CUPS_PRINTER" 2>/dev/null || true
@@ -2877,18 +2562,20 @@ PYEOF
                 -m "$cli_model" \
                 -D "$CUPS_PRINTER_DESC" \
                 -L "$CUPS_PRINTER_LOC" \
-                -o printer-is-shared=false
-        elif [ -n "$cli_ppd" ]; then
+                -o printer-is-shared=false 2>/dev/null && added=1
+        fi
+        if [ "$added" -eq 0 ] && [ -n "$cli_ppd" ]; then
             lpadmin -p "$CUPS_PRINTER" -E \
                 -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
                 -P "$cli_ppd" \
                 -D "$CUPS_PRINTER_DESC" \
                 -L "$CUPS_PRINTER_LOC" \
-                -o printer-is-shared=false
-        else
+                -o printer-is-shared=false 2>/dev/null && added=1
+        fi
+        if [ "$added" -eq 0 ]; then
             lpadmin -p "$CUPS_PRINTER" -E \
                 -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
-                -m everywhere \
+                -m raw \
                 -D "$CUPS_PRINTER_DESC" \
                 -L "$CUPS_PRINTER_LOC" \
                 -o printer-is-shared=false 2>/dev/null || \
@@ -2903,7 +2590,7 @@ PYEOF
         cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
         lpadmin -d "$CUPS_PRINTER"
         lpoptions -d "$CUPS_PRINTER" >/dev/null 2>&1 || true
-        hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${srv_ip}:631/printers/${CUPS_PRINTER} -m ${cli_model:-everywhere} && lpadmin -d $CUPS_PRINTER"
+        hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${srv_ip}:631/printers/${CUPS_PRINTER} -m ${cli_model:-raw} && lpadmin -d $CUPS_PRINTER"
 
         info "Параметры добавленного принтера '${CUPS_PRINTER}' (веб-панель: http://localhost:631/printers/${CUPS_PRINTER}):"
         lpstat -p "$CUPS_PRINTER" -l 2>/dev/null | head -n 6 || true
@@ -3000,14 +2687,18 @@ PYEOF
         fi
 
         if [ "$port_blocked" -eq 1 ]; then
-            info "Так как IP ${my_cli_ip} сейчас в бане на порт ${ssh_p}, жду 62 сек до автоснятия 1-минутного бана, чтобы показать лог и статус с HQ-SRV..."
-            local sec=62
-            while [ "$sec" -gt 0 ]; do
-                printf '\r  Ожидание разбана: %2d сек... ' "$sec"
+            info "IP ${my_cli_ip} сейчас в бане на порт ${ssh_p}, ожидаю снятие 1-минутного бана для запроса статуса и логов с HQ-SRV..."
+            local elapsed=0
+            while [ "$elapsed" -lt 66 ]; do
+                if timeout 2 bash -c "exec 3<>/dev/tcp/${srv_ip}/${ssh_p}" 2>/dev/null; then
+                    exec 3<&- 3>&- 2>/dev/null || true
+                    break
+                fi
+                printf '\r  Ожидание разбана: %2d / 64 сек... ' "$elapsed"
                 sleep 2
-                sec=$((sec - 2))
+                elapsed=$((elapsed + 2))
             done
-            printf '\r                                        \r'
+            printf '\r                                          \r'
         fi
 
         info "Запрашиваю статус fail2ban и журнал банов на HQ-SRV (${srv_ip})..."
@@ -3241,10 +2932,10 @@ PYEOF
             ISP)
                 systemctl is-active --quiet nginx && _ok "Задание 2: Nginx активен" || _fail "Задание 2: Nginx не запущен"
                 local c1 c2 c3
-                c1="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' -H "Host: web.${DOMAIN}" https://127.0.0.1 || echo 000)"
-                c2="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' -u "${PROXY_AUTH_USER}:${PROXY_AUTH_PASS}" -H "Host: web.${DOMAIN}" https://127.0.0.1 || echo 000)"
+                c1="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' --resolve "web.${DOMAIN}:443:127.0.0.1" "https://web.${DOMAIN}" || echo 000)"
+                c2="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' -u "${PROXY_AUTH_USER}:${PROXY_AUTH_PASS}" --resolve "web.${DOMAIN}:443:127.0.0.1" "https://web.${DOMAIN}" || echo 000)"
                 [ "$c1" = "401" ] && [ "$c2" = "200" ] && _ok "Задание 3-4: HTTPS + Basic Auth для web.${DOMAIN} (401 -> 200)" || _fail "Задание 3-4: Коды web.${DOMAIN}: $c1 / $c2 (при 502 проверьте ${WEB_BACKEND_URL})"
-                c3="$(curl -sk -m 3 -o /dev/null -w '%{http_code}' -H "Host: docker.${DOMAIN}" https://127.0.0.1 || echo 000)"
+                c3="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' --resolve "docker.${DOMAIN}:443:127.0.0.1" "https://docker.${DOMAIN}" || echo 000)"
                 [ "$c3" = "200" ] && _ok "Задание 2-4: HTTPS docker.${DOMAIN} (200 OK)" || _fail "Задание 2-4: Код docker.${DOMAIN}: $c3 (при 502 проверьте ${DOCKER_BACKEND_URL})"
                 ;;
             HQ-SRV)
