@@ -779,8 +779,25 @@ EOF
     }
 
     # =========================================================================
-    # Кибер Бэкап: автоустановка (-a) + автонастройка веб-консоли через API
+    # Кибер Бэкап: автоустановка (-a) + права групп + автонастройка веб-консоли
     # =========================================================================
+    grant_cb_group_access() {
+        local grp added=0
+        while read -r grp; do
+            [ -n "$grp" ] || continue
+            usermod -aG "$grp" root 2>/dev/null && added=1 || true
+            id "$CB_ADMIN" >/dev/null 2>&1 && usermod -aG "$grp" "$CB_ADMIN" 2>/dev/null || true
+        done < <(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}')
+
+        if [ "$added" -eq 1 ]; then
+            local u
+            while read -r u; do
+                [ -n "$u" ] || continue
+                systemctl restart "$u" 2>/dev/null || true
+            done < <(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(asm|ams|account|management)' || true)
+        fi
+    }
+
     list_cb_running_units() {
         systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null \
             | awk '{print $1}' \
@@ -997,6 +1014,7 @@ EOF
             "$inst" "${cb_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -W 9877 --ams-tcp-port=7780"
             command rm -rf "$cb_tmp" 2>/dev/null || true
+            grant_cb_group_access
             start_cb_installed_units
 
             info "Ожидаю запуск веб-консоли на порту 9877..."
@@ -1013,6 +1031,11 @@ EOF
         else
             local hq_root_pass=""
             hq_root_pass=$(ask_secret "Пароль root на HQ-SRV (${HQ_SRV_IP}) для авторегистрации StorageServer" "$SSH_PASS")
+
+            info "Проверяю права группы доступа для root на HQ-SRV (${HQ_SRV_IP})..."
+            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
+                "sudo bash -c 'for g in \$(getent group | awk -F: \"tolower(\\\$1) ~ /(acronis|cyber)/ {print \\\$1}\"); do usermod -aG \"\$g\" root 2>/dev/null || true; usermod -aG \"\$g\" ${CB_ADMIN} 2>/dev/null || true; done'" 2>/dev/null || true
+
             grep -q -- '--id=' <<< "$help_txt" && cb_args+=(-i "$comp_ids")
             if grep -q -- '--rain=' <<< "$help_txt" || grep -Eq '(^|[[:space:]])-C([[:space:],|]|$)' <<< "$help_txt"; then
                 cb_args+=(-C "$HQ_SRV_IP")
@@ -1032,7 +1055,14 @@ EOF
             "$inst" "${cb_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
             command rm -rf "$cb_tmp" 2>/dev/null || true
+            grant_cb_group_access
             start_cb_installed_units
+
+            local reg_tool=""
+            reg_tool="$(find /usr/lib -maxdepth 4 -type f -name 'RegisterAgent' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$reg_tool" ] && [ -x "$reg_tool" ]; then
+                "$reg_tool" -o register -t cloud -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
+            fi
 
             while [ "$w" -lt 20 ]; do
                 if is_cb_cli_active; then
@@ -1076,6 +1106,7 @@ EOF
         local rc=0
 
         if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
+            grant_cb_group_access
             info "Настраиваю хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
             eval "$py_cmd" <<'PYEOF'
 import base64
@@ -1960,14 +1991,24 @@ EOF
             sed -i -E 's/^[[:space:]]*BrowseLocalProtocols[[:space:]]+.*/BrowseLocalProtocols CUPS dnssd/g' /etc/cups/cupsd.conf
             sed -i -E 's/^[[:space:]]*DefaultShared[[:space:]]+.*/DefaultShared Yes/g' /etc/cups/cupsd.conf
             python3 - <<'PYEOF'
+import re
+
 p = "/etc/cups/cupsd.conf"
 with open(p, "r", encoding="utf-8", errors="replace") as f:
     txt = f.read()
 
-if "Allow all" not in txt:
-    txt = txt.replace("<Location />", "<Location />\n  Allow all")
-    txt = txt.replace("<Location /printers>", "<Location /printers>\n  Allow all")
-    txt = txt.replace("<Location /admin>", "<Location /admin>\n  Allow all")
+if re.search(r'^\s*DefaultEncryption\b', txt, flags=re.M):
+    txt = re.sub(r'^\s*DefaultEncryption\b.*', 'DefaultEncryption Never', txt, flags=re.M)
+else:
+    txt = "DefaultEncryption Never\n" + txt
+
+txt = re.sub(r'^\s*AuthType\s+Default\b', '  AuthType None', txt, flags=re.M)
+txt = re.sub(r'^(\s*Require\s+user\s+@OWNER\s+@SYSTEM\b)', r'# \1', txt, flags=re.M)
+
+for loc in ("<Location />", "<Location /printers>", "<Location /admin>"):
+    marker = f"{loc}\n  Order allow,deny\n  Allow all"
+    if loc in txt and marker not in txt:
+        txt = txt.replace(loc, marker)
 
 with open(p, "w", encoding="utf-8") as f:
     f.write(txt)
@@ -1997,17 +2038,18 @@ PYEOF
             [ -n "$ppd_file" ] && lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -P "$ppd_file" -o printer-is-shared=true || \
                 lpadmin -p "$CUPS_PRINTER" -E -v cups-pdf:/ -o printer-is-shared=true
         fi
+        cancel -a "$CUPS_PRINTER" 2>/dev/null || true
         cupsenable "$CUPS_PRINTER" 2>/dev/null || true
         cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
         lpadmin -d "$CUPS_PRINTER" 2>/dev/null || true
         hist "lpadmin -p $CUPS_PRINTER -E -v cups-pdf:/ -o printer-is-shared=true"
 
-        mkdir -p /var/spool/cups-pdf/ANON /var/spool/cups-pdf/root 2>/dev/null || true
+        mkdir -p /var/spool/cups-pdf/ANONYMOUS /var/spool/cups-pdf/ANON /var/spool/cups-pdf/root 2>/dev/null || true
         chmod -R 1777 /var/spool/cups-pdf 2>/dev/null || true
 
         if lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -Eq '[:.]631[[:space:]]'; then
             printf 'HQ-SRV CUPS test print %s\n' "$(date '+%F %T')" | lp -d "$CUPS_PRINTER" -t "HQ-SRV-SelfTest" >/dev/null 2>&1 || true
-            log "Принтер '$CUPS_PRINTER' опубликован и слушает порт 631."
+            log "Принтер '$CUPS_PRINTER' опубликован (DefaultEncryption Never, AuthType None) и слушает порт 631."
             return 0
         fi
         err "Не удалось настроить/опубликовать принтер '$CUPS_PRINTER' на порту 631"
@@ -2026,16 +2068,19 @@ PYEOF
 
         local sshd_cfg="/etc/openssh/sshd_config"
         [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
-        local need_max_tries=$((F2B_MAXRETRY + 2))
+        local need_max_tries=$((F2B_MAXRETRY + 3))
         if [ -f "$sshd_cfg" ]; then
             if grep -Eq '^[[:space:]]*#?[[:space:]]*MaxAuthTries[[:space:]]+' "$sshd_cfg"; then
                 local cur_tries
                 cur_tries="$(awk 'tolower($1)=="maxauthtries"{print $2; exit}' "$sshd_cfg" 2>/dev/null || echo 6)"
                 if [ "${cur_tries:-6}" -le "$F2B_MAXRETRY" ]; then
                     sed -i -E "s/^[[:space:]]*#?[[:space:]]*MaxAuthTries[[:space:]].*/MaxAuthTries ${need_max_tries}/" "$sshd_cfg"
-                    systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
                 fi
             fi
+            grep -Eq '^[[:space:]]*#?[[:space:]]*LogLevel[[:space:]]+' "$sshd_cfg" \
+                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*LogLevel[[:space:]].*/LogLevel INFO/' "$sshd_cfg" \
+                || echo "LogLevel INFO" >> "$sshd_cfg"
+            systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
         fi
 
         ensure_iptables_tcp_accept "$F2B_SSH_PORT"
@@ -2046,12 +2091,15 @@ PYEOF
         }
 
         local b_cfg=""
-        if [ -f /var/log/auth.log ]; then
+        if [ -f /var/log/auth/all ]; then
+            systemctl is-active --quiet syslog-ng 2>/dev/null || systemctl start syslog-ng 2>/dev/null || true
+            b_cfg=$'backend = auto\nlogpath = /var/log/auth/all'
+        elif [ -f /var/log/auth.log ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/auth.log'
         elif [ -f /var/log/secure ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/secure'
         else
-            b_cfg=$'backend = systemd\njournalmatch = _SYSTEMD_UNIT=sshd.service + _SYSTEMD_UNIT=ssh.service + SYSLOG_IDENTIFIER=sshd'
+            b_cfg=$'backend = systemd'
         fi
 
         cat > /etc/fail2ban/jail.local <<EOF
@@ -2065,7 +2113,7 @@ banaction_allports = iptables-allports
 [sshd]
 enabled = true
 port = ${F2B_SSH_PORT}
-filter = sshd
+filter = sshd[mode=aggressive]
 ${b_cfg}
 EOF
         hist "nano /etc/fail2ban/jail.local"
@@ -2111,6 +2159,7 @@ EOF
 
         local srv_ok=0
         if is_cb_srv_active; then
+            grant_cb_group_access
             log "Сервер управления Кибер Бэкап уже запущен (порт 9877)."
             srv_ok=1
         else
@@ -2282,20 +2331,29 @@ EOF
         local test_file="/tmp/hq_cli_print_test_$$.txt"
         printf 'Test print from HQ-CLI to %s (%s) at %s\n' "$printer_name" "$srv_ip" "$(date '+%F %T')" > "$test_file"
 
-        if ! lpstat -p "$printer_name" >/dev/null 2>&1; then
-            lpadmin -p "$printer_name" -E -v "ipp://${srv_ip}:631/printers/${printer_name}" 2>/dev/null || true
-            lpadmin -d "$printer_name" 2>/dev/null || true
-        fi
+        cancel -a "$printer_name" 2>/dev/null || true
+        lpadmin -p "$printer_name" -E -v "ipp://${srv_ip}:631/printers/${printer_name}" 2>/dev/null || true
+        lpadmin -d "$printer_name" 2>/dev/null || true
+        cupsenable "$printer_name" 2>/dev/null || true
+        cupsaccept "$printer_name" 2>/dev/null || true
 
         local job_out=""
-        job_out="$(lp -d "$printer_name" -t "HQ-CLI-Test" "$test_file" 2>&1 || true)"
+        job_out="$(LC_ALL=C lp -d "$printer_name" -t "HQ-CLI-Test" "$test_file" 2>&1 || true)"
         hist "lp -d $printer_name $test_file && lpstat -o"
         command rm -f "$test_file" 2>/dev/null || true
 
         info "Результат отправки на печать: ${job_out:-нет вывода}"
-        lpstat -p "$printer_name" -o 2>/dev/null || true
-        if echo "$job_out" | grep -qiE 'request id|is '; then
-            log "Тест печати с HQ-CLI на принтер '${printer_name}' (${srv_ip}) выполнен!"
+        sleep 2
+        local pending_jobs=""
+        pending_jobs="$(lpstat -o 2>/dev/null || true)"
+        if [ -n "$pending_jobs" ]; then
+            warn "Задание ещё в очереди (проверьте DefaultEncryption Never и AuthType None в /etc/cups/cupsd.conf на HQ-SRV):"
+            printf '%s\n' "$pending_jobs"
+            return 1
+        fi
+
+        if echo "$job_out" | grep -qiE 'request id|id запроса|запрос|is '; then
+            log "Тест печати с HQ-CLI на принтер '${printer_name}' (${srv_ip}) выполнен, задание ушло на сервер!"
             return 0
         fi
         err "Не удалось отправить тестовое задание печати на '${printer_name}' (${srv_ip})."
@@ -2318,17 +2376,20 @@ EOF
             info "Попытка #${attempt} неверного входа на ${target_u}@${srv_ip}:${ssh_p}..."
             if command -v sshpass >/dev/null 2>&1; then
                 sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password \
+                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
+                    -o PreferredAuthentications=password \
                     -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
             else
                 timeout 4 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password \
+                    -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
+                    -o PreferredAuthentications=password \
                     -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
             fi
             attempt=$((attempt + 1))
             sleep 1
         done
 
+        sleep 2
         local my_cli_ip=""
         my_cli_ip="$(ip -o -4 route get "$srv_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
         [ -z "$my_cli_ip" ] && my_cli_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
@@ -2353,7 +2414,7 @@ EOF
             fi
         fi
 
-        warn "Бан пока не зафиксирован в 'fail2ban-client status sshd' (проверьте на HQ-SRV: journalctl -u fail2ban -n 30 и iptables -S f2b-sshd)."
+        warn "Бан пока не зафиксирован в 'fail2ban-client status sshd' (проверьте на HQ-SRV: tail -n 20 /var/log/auth/all и iptables -S f2b-sshd)."
         return 1
     }
 
@@ -2446,9 +2507,12 @@ EOF
         CUPS_PRINTER=$(ask "Имя виртуального принтера на HQ-SRV" "$CUPS_PRINTER")
         apt_install cups >/dev/null 2>&1 || true
         systemctl enable --now cups >/dev/null 2>&1 || true
+        cancel -a "$CUPS_PRINTER" 2>/dev/null || true
         lpadmin -p "$CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CUPS_PRINTER}"
         lpadmin -d "$CUPS_PRINTER"
         lpoptions -d "$CUPS_PRINTER" >/dev/null 2>&1 || true
+        cupsenable "$CUPS_PRINTER" 2>/dev/null || true
+        cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
         hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${HQ_SRV_IP}:631/printers/${CUPS_PRINTER} && lpadmin -d $CUPS_PRINTER"
         if lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER"; then
             if [ "$(ask_yn "Отправить тестовую печать с HQ-CLI на принтер '${CUPS_PRINTER}' (${HQ_SRV_IP})? (y/n)" "y")" = "y" ]; then
@@ -2596,7 +2660,7 @@ EOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v9 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v10 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
