@@ -16,6 +16,11 @@ mod3_main() {
         return 1
     fi
 
+    # Отключаем системные HTTP/HTTPS-прокси для локальных подсетей, чтобы не получать 503 на 127.0.0.1 / 192.168.x.x
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY 2>/dev/null || true
+    export no_proxy="127.0.0.1,localhost,192.168.0.0/16,172.16.0.0/12,10.0.0.0/8,.au-team.irpo"
+    export NO_PROXY="$no_proxy"
+
     local SCRIPT_SELF_PATH="${BASH_SOURCE[0]:-$0}"
     local SCRIPT_SELF_NAME=""
     [ -n "$SCRIPT_SELF_PATH" ] && SCRIPT_SELF_NAME="$(basename "$SCRIPT_SELF_PATH")"
@@ -48,6 +53,7 @@ mod3_main() {
     local TEST_IMPORTED_USER="malexander"
 
     local SSH_PASS="P@ssw0rd"
+    local ROOT_PASS_HQ_SRV="" ROOT_PASS_HQ_CLI=""
     local SSH_PORT_HQ_SRV="2027" SSH_PORT_BR_SRV="2027" SSH_PORT_HQ_CLI="22" SSH_PORT_ISP="22"
     local USER_HQ_SRV="sshuser" USER_BR_SRV="sshuser" USER_HQ_CLI="hq-cli" USER_ISP="net_admin"
 
@@ -149,6 +155,151 @@ mod3_main() {
         command -v iptables >/dev/null 2>&1 || return 0
         iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || \
             iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+    }
+
+    ensure_cb_firewall_and_hosts() {
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true
+            iptables -C OUTPUT -o lo -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -o lo -j ACCEPT 2>/dev/null || true
+            iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+                iptables -C INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+                iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+            iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || \
+                iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || true
+        fi
+        if [ -f /etc/hosts ]; then
+            grep -qE "[[:space:]]hq-srv(\.${DOMAIN})?([[:space:]]|\$)" /etc/hosts || \
+                printf '%s hq-srv.%s hq-srv\n' "$HQ_SRV_IP" "$DOMAIN" >> /etc/hosts
+            grep -qE "[[:space:]]hq-cli(\.${DOMAIN})?([[:space:]]|\$)" /etc/hosts || \
+                printf '%s hq-cli.%s hq-cli\n' "$HQ_CLI_IP" "$DOMAIN" >> /etc/hosts
+            grep -qE "[[:space:]]br-srv(\.${DOMAIN})?([[:space:]]|\$)" /etc/hosts || \
+                printf '%s br-srv.%s br-srv\n' "$BR_SRV_IP" "$DOMAIN" >> /etc/hosts
+        fi
+    }
+
+    # --- Проверка пароля локально и удаленно (ALT Linux /etc/tcb + /etc/shadow) ---
+    verify_local_user_password() {
+        local user="$1" pass="$2"
+        [ -n "$pass" ] || return 1
+        local pw_b64
+        pw_b64="$(printf '%s' "$pass" | base64 -w0 2>/dev/null || printf '%s' "$pass" | base64 | tr -d '\n')"
+        python3 - "$user" "$pw_b64" <<'PYEOF'
+import base64, crypt, os, sys
+
+user = sys.argv[1]
+pw = base64.b64decode(sys.argv[2]).decode("utf-8", errors="replace")
+
+def get_hash(u):
+    for path in (f"/etc/tcb/{u}/shadow", "/etc/shadow"):
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        parts = line.rstrip("\r\n").split(":")
+                        if len(parts) >= 2 and parts[0] == u:
+                            return parts[1]
+            except Exception:
+                pass
+    return None
+
+h = get_hash(user)
+if not h:
+    sys.exit(2)
+if h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*"):
+    sys.exit(1)
+sys.exit(0 if crypt.crypt(pw, h) == h else 1)
+PYEOF
+        local rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        if [ "$rc" -eq 2 ] && command -v sshpass >/dev/null 2>&1; then
+            local lp; lp="$(detect_local_ssh_port)"
+            sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=3 -o PubkeyAuthentication=no \
+                -o PreferredAuthentications=keyboard-interactive,password \
+                -p "$lp" "${user}@127.0.0.1" "true" >/dev/null 2>&1 && return 0
+        fi
+        return 1
+    }
+
+    verify_remote_user_password() {
+        local ip="$1" ssh_port="$2" ssh_user="$3" ssh_pass="$4" target_user="$5" target_pass="$6"
+        [ -n "$target_pass" ] || return 1
+        local pw_b64
+        pw_b64="$(printf '%s' "$target_pass" | base64 -w0 2>/dev/null || printf '%s' "$target_pass" | base64 | tr -d '\n')"
+        run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
+            "sudo python3 - '${target_user}' '${pw_b64}'" <<'PYEOF'
+import base64, crypt, os, sys
+
+user = sys.argv[1]
+pw = base64.b64decode(sys.argv[2]).decode("utf-8", errors="replace")
+
+def get_hash(u):
+    for path in (f"/etc/tcb/{u}/shadow", "/etc/shadow"):
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        parts = line.rstrip("\r\n").split(":")
+                        if len(parts) >= 2 and parts[0] == u:
+                            return parts[1]
+            except Exception:
+                pass
+    return None
+
+h = get_hash(user)
+if not h or h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*"):
+    sys.exit(1)
+sys.exit(0 if crypt.crypt(pw, h) == h else 1)
+PYEOF
+        local rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        if command -v sshpass >/dev/null 2>&1; then
+            sshpass -p "$target_pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=4 -o PubkeyAuthentication=no \
+                -o PreferredAuthentications=keyboard-interactive,password \
+                -p "$ssh_port" "${target_user}@${ip}" "true" >/dev/null 2>&1 && return 0
+        fi
+        return 1
+    }
+
+    ask_verified_local_password() {
+        local prompt="$1" user="$2" def_pass="$3" candidate=""
+        if [ -n "$def_pass" ] && verify_local_user_password "$user" "$def_pass"; then
+            candidate=$(ask_secret "$prompt" "$def_pass")
+        else
+            read -r -s -p "${prompt}: " candidate
+            echo "" >&2
+        fi
+        while true; do
+            if [ -n "$candidate" ] && verify_local_user_password "$user" "$candidate"; then
+                info "Пароль для '${user}' (локально) подтвержден." >&2
+                echo "$candidate"
+                return 0
+            fi
+            err "Введенный пароль НЕ подходит для пользователя '${user}'!" >&2
+            read -r -s -p "Повторите ввод пароля для '${user}': " candidate
+            echo "" >&2
+        done
+    }
+
+    ask_verified_remote_password() {
+        local prompt="$1" ip="$2" ssh_port="$3" ssh_user="$4" ssh_pass="$5" target_user="$6" def_pass="$7" candidate=""
+        if [ -n "$def_pass" ] && verify_remote_user_password "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$target_user" "$def_pass"; then
+            candidate=$(ask_secret "$prompt" "$def_pass")
+        else
+            read -r -s -p "${prompt}: " candidate
+            echo "" >&2
+        fi
+        while true; do
+            if [ -n "$candidate" ] && verify_remote_user_password "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$target_user" "$candidate"; then
+                info "Пароль для '${target_user}' на ${ip} подтвержден." >&2
+                echo "$candidate"
+                return 0
+            fi
+            err "Введенный пароль НЕ подходит для пользователя '${target_user}' на ${ip}!" >&2
+            read -r -s -p "Повторите ввод пароля для '${target_user}' на ${ip}: " candidate
+            echo "" >&2
+        done
     }
 
     clean_disk_for_cyberbackup() {
@@ -781,18 +932,15 @@ EOF
     }
 
     # =========================================================================
-    # Кибер Бэкап: исправление PAM (ALT Linux), права групп, автоустановка и API
+    # Кибер Бэкап: исправление PAM (ALT Linux), права групп, запуск служб и API
     # =========================================================================
     fix_cyberbackup_pam_and_perms() {
         local admin_user="${1:-irpoadmin}"
         local extra_user="${2:-sshuser}"
-        local pam_f grp svc_u u changed=0
+        local pam_f grp svc_u changed=0
 
         mkdir -p /etc/pam.d
 
-        # 1. В ALT Linux нет common-auth / password-auth, используется system-auth (pam_tcb).
-        # Явно создаем /etc/pam.d/acronisagent и перезаписываем все PAM-профили Acronis/CyberBackup,
-        # чтобы PAM не уходил в /etc/pam.d/other (pam_deny.so).
         for pam_f in /etc/pam.d/acronisagent /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
             case "$pam_f" in
                 *'*'*) continue ;;
@@ -808,8 +956,6 @@ EOF
             changed=1
         done
 
-        # 2. В ALT Linux службы acronis_asm / acronis_ams работают от системного пользователя acronis/cyberbackup.
-        # Добавляем их в группы tcb и shadow, чтобы pam_tcb мог проверять пароли в /etc/tcb!
         for svc_u in acronis cyberbackup cyberprotect; do
             if id "$svc_u" >/dev/null 2>&1; then
                 getent group tcb >/dev/null 2>&1 && usermod -aG tcb "$svc_u" 2>/dev/null || true
@@ -818,7 +964,6 @@ EOF
             fi
         done
 
-        # 3. Добавляем root, irpoadmin и sshuser во все группы acronis/cyber и wheel
         for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
             usermod -aG "$grp" root 2>/dev/null && changed=1 || true
             id "$admin_user" >/dev/null 2>&1 && usermod -aG "$grp" "$admin_user" 2>/dev/null || true
@@ -829,7 +974,6 @@ EOF
             id "$admin_user" >/dev/null 2>&1 && usermod -aG wheel "$admin_user" 2>/dev/null || true
         }
 
-        # 4. Убираем блокировки pam_succeed_if из конфигов Account Server
         local acc_xml
         for acc_xml in /etc/Acronis/*.config /etc/Acronis/*/*.config /var/lib/Acronis/*/*.config; do
             [ -f "$acc_xml" ] || continue
@@ -839,13 +983,8 @@ EOF
             fi
         done
 
-        if [ "$changed" -eq 1 ]; then
-            systemctl daemon-reload 2>/dev/null || true
-            for u in $(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(acronis|cyber|asm|ams)' || true); do
-                systemctl restart "$u" 2>/dev/null || true
-            done
-            sleep 2
-        fi
+        ensure_cb_firewall_and_hosts
+        [ "$changed" -eq 1 ] && systemctl daemon-reload 2>/dev/null || true
     }
 
     list_cb_running_units() {
@@ -857,7 +996,13 @@ EOF
 
     start_cb_installed_units() {
         local u init_s
+        ensure_cb_firewall_and_hosts
         systemctl daemon-reload 2>/dev/null || true
+        for u in acronis_asm.service acronis_ams.service acronis_mms.service acronis_web.service acronis_asn.service; do
+            systemctl list-unit-files "$u" >/dev/null 2>&1 && {
+                systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
+            }
+        done
         while read -r u; do
             [ -n "$u" ] || continue
             systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
@@ -871,6 +1016,27 @@ EOF
             [ -x "$init_s" ] || continue
             "$init_s" status >/dev/null 2>&1 || "$init_s" start >/dev/null 2>&1 || true
         done
+    }
+
+    # Ожидание полной готовности внутренних служб за портом 9877 (устраняет HTTP 503)
+    wait_cb_api_ready() {
+        local host="$1" max_sec="${2:-45}"
+        local elapsed=0 code_http="000" code_https="000"
+        while [ "$elapsed" -lt "$max_sec" ]; do
+            code_http="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+            code_https="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' "https://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+            if [[ "$code_http" =~ ^(200|401|403|405)$ ]] || [[ "$code_https" =~ ^(200|401|403|405)$ ]]; then
+                log "API сервера управления (${host}:9877) готов (HTTP=${code_http}, HTTPS=${code_https})."
+                return 0
+            fi
+            if [ "$elapsed" -eq 0 ] || [ $((elapsed % 10)) -eq 0 ]; then
+                info "Ожидаю готовность бэкенда acronis_asm/ams на ${host}:9877 (сейчас HTTP=${code_http}, HTTPS=${code_https}, ${elapsed}/${max_sec}с)..."
+            fi
+            sleep 2
+            elapsed=$((elapsed + 2))
+        done
+        warn "Таймаут ожидания API на ${host}:9877 (HTTP=${code_http}, HTTPS=${code_https})."
+        return 1
     }
 
     is_cb_agent_active() {
@@ -1019,6 +1185,7 @@ EOF
     run_cyberbackup_auto() {
         local role="$1" inst="$2"
         local work_dir; work_dir="$(pick_cb_work_dir)"
+        ensure_cb_firewall_and_hosts
 
         local root_mb raid_mb
         root_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
@@ -1072,22 +1239,19 @@ EOF
             fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
             start_cb_installed_units
 
-            info "Ожидаю запуск веб-консоли на порту 9877..."
-            while [ "$w" -lt 25 ]; do
-                if is_cb_srv_active; then
-                    running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
-                    log "Сервер управления Кибер Бэкап активен (порт 9877 | службы: ${running_u:-OK})!"
-                    return 0
-                fi
-                sleep 1; w=$((w + 1))
-            done
-            err "Сервер управления не поднял порт 9877 (проверьте свободное место на /: df -h /)."
+            info "Ожидаю запуск веб-консоли и внутренних служб (acronis_asm/ams) на порту 9877..."
+            if wait_cb_api_ready "127.0.0.1" 45; then
+                running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
+                log "Сервер управления Кибер Бэкап активен и готов к подключениям (порт 9877 | службы: ${running_u:-OK})!"
+                return 0
+            fi
+            err "Сервер управления не ответил на 9877 (проверьте свободное место на /: df -h / и ОЗУ: free -m)."
             return 1
         else
-            local hq_root_pass=""
-            hq_root_pass=$(ask_secret "Пароль root на HQ-SRV (${HQ_SRV_IP}) для авторегистрации StorageServer" "$SSH_PASS")
+            ROOT_PASS_HQ_SRV="$(ask_verified_remote_password "Пароль root на HQ-SRV (${HQ_SRV_IP}) для авторегистрации StorageServer" "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
+            local hq_root_pass="$ROOT_PASS_HQ_SRV"
 
-            info "Синхронизирую PAM (system-auth) и группы доступа на HQ-SRV (${HQ_SRV_IP}) перед регистрацией..."
+            info "Подготавливаю службы (acronis_asm/ams/mms/web), firewall (lo, 9877, 7780) и PAM на HQ-SRV (${HQ_SRV_IP})..."
             run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" "sudo bash -s" <<'REMPAM'
 mkdir -p /etc/pam.d
 for pam_f in /etc/pam.d/acronisagent /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
@@ -1106,31 +1270,59 @@ for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'
     id irpoadmin >/dev/null 2>&1 && usermod -aG "$grp" irpoadmin 2>/dev/null || true
 done
 getent group wheel >/dev/null 2>&1 && usermod -aG wheel root 2>/dev/null || true
+
+if command -v iptables >/dev/null 2>&1; then
+    iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true
+    iptables -C OUTPUT -o lo -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -o lo -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || \
+        iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || true
+fi
+
 systemctl daemon-reload 2>/dev/null || true
-for u in $(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(acronis|cyber|asm|ams)' || true); do
-    systemctl restart "$u" 2>/dev/null || true
+for u in acronis_asm.service acronis_ams.service acronis_mms.service acronis_web.service; do
+    systemctl list-unit-files "$u" >/dev/null 2>&1 && systemctl restart "$u" 2>/dev/null || true
+done
+for init_s in /etc/rc.d/init.d/*acronis* /etc/rc.d/init.d/*cyber* /etc/init.d/*acronis* /etc/init.d/*cyber*; do
+    [ -x "$init_s" ] || continue
+    "$init_s" status >/dev/null 2>&1 || "$init_s" start >/dev/null 2>&1 || true
 done
 REMPAM
-            sleep 2
 
-            grep -q -- '--id=' <<< "$help_txt" && cb_args+=(-i "$comp_ids")
+            # Ждем пока HQ-SRV:9877 перестанет отдавать HTTP 503 и начнет отдавать 401/200!
+            if ! wait_cb_api_ready "$HQ_SRV_IP" 45; then
+                err "Сервер управления на ${HQ_SRV_IP}:9877 по-прежнему недоступен или возвращает 503. Проверьте службы на HQ-SRV."
+                command rm -rf "$cb_tmp" 2>/dev/null || true
+                return 1
+            fi
+
+            local -a reg_args=("${cb_args[@]}")
+            grep -q -- '--id=' <<< "$help_txt" && reg_args+=(-i "$comp_ids")
             if grep -q -- '--rain=' <<< "$help_txt" || grep -Eq '(^|[[:space:]])-C([[:space:],|]|$)' <<< "$help_txt"; then
-                cb_args+=(-C "$HQ_SRV_IP")
+                reg_args+=(-C "$HQ_SRV_IP")
             fi
             if grep -q -- '--login=' <<< "$help_txt"; then
-                cb_args+=(--login=root)
+                reg_args+=(--login=root)
             else
-                cb_args+=(-g root)
+                reg_args+=(-g root)
             fi
             if grep -q -- '--password=' <<< "$help_txt"; then
-                cb_args+=(--password="$hq_root_pass")
+                reg_args+=(--password="$hq_root_pass")
             else
-                cb_args+=(-w "$hq_root_pass")
+                reg_args+=(-w "$hq_root_pass")
             fi
 
             info "Тихая автоустановка на HQ-CLI (компоненты: ${comp_ids} -> ${HQ_SRV_IP}, tmp: ${cb_tmp})..."
-            "$inst" "${cb_args[@]}" || true
+            "$inst" "${reg_args[@]}" || true
             hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
+
+            # Если авторегистрация в момент установки не сработала — ставим пакеты локально и регистрируем через RegisterAgent
+            if ! is_cb_cli_active; then
+                warn "Пробую локальную установку компонентов (${comp_ids}) с последующей регистрацией через RegisterAgent..."
+                local -a local_args=("${cb_args[@]}")
+                grep -q -- '--id=' <<< "$help_txt" && local_args+=(-i "$comp_ids")
+                "$inst" "${local_args[@]}" || true
+            fi
+
             command rm -rf "$cb_tmp" 2>/dev/null || true
             fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_CLI"
             start_cb_installed_units
@@ -1153,7 +1345,7 @@ REMPAM
 
             err "Службы агента или узла хранения Кибер Бэкап не обнаружены после автоустановки."
             info "Диагностика юнитов и портов:"
-            systemctl list-units --all --no-pager 2>/dev/null | grep -iE 'acronis|cyber|storage' || true
+            systemctl list-units --all --no-pager 2>/dev/null | grep -iE 'acronis|cyber|storageserver|storage_node|mms|ams|asm|asn' || true
             ss -tlpn 2>/dev/null | grep -E '9850|9851|9852|7780|9877' || true
             return 1
         fi
@@ -1167,8 +1359,15 @@ REMPAM
         set_ctx "${DETECTED_ROLE:-NODE}:CB-WEB-AUTO"
 
         local srv_root_pass="" cli_root_pass=""
-        srv_root_pass=$(ask_secret "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "$SSH_PASS")
-        cli_root_pass=$(ask_secret "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "$SSH_PASS")
+        if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
+            ROOT_PASS_HQ_SRV="$(ask_verified_local_password "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
+            ROOT_PASS_HQ_CLI="$(ask_verified_remote_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI" "$SSH_PASS" "root" "${ROOT_PASS_HQ_CLI:-$SSH_PASS}")"
+        else
+            ROOT_PASS_HQ_SRV="$(ask_verified_remote_password "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
+            ROOT_PASS_HQ_CLI="$(ask_verified_local_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "root" "${ROOT_PASS_HQ_CLI:-$SSH_PASS}")"
+        fi
+        srv_root_pass="$ROOT_PASS_HQ_SRV"
+        cli_root_pass="$ROOT_PASS_HQ_CLI"
 
         BACKUP_DIR=$(ask "Каталог хранилища на узле hq-cli" "$BACKUP_DIR")
         CB_VAULT_NAME=$(ask "Имя хранилища в веб-консоли" "$CB_VAULT_NAME")
@@ -1186,6 +1385,8 @@ REMPAM
 
         if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
             fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
+            start_cb_installed_units
+            wait_cb_api_ready "127.0.0.1" 45 || true
             info "Настраиваю подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
             eval "$py_cmd" <<'PYEOF'
 import base64
@@ -1222,6 +1423,7 @@ class CBClient:
         self.ctx = ssl._create_unverified_context()
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=self.ctx),
             urllib.request.HTTPHandler(),
             urllib.request.HTTPCookieProcessor(self.jar),
@@ -1270,17 +1472,29 @@ class CBClient:
         except Exception as e:
             return 0, {"error": str(e)}
 
-    def login(self, username: str, password: str) -> bool:
+    def wait_backend(self, timeout_sec: int = 40) -> bool:
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            st, _ = self.req("GET", "/api/account_server/v2/users/me")
+            if st in (200, 401, 403, 405):
+                return True
+            time.sleep(2)
+        return False
+
+    def login(self, username: str, password: str):
         self.req("GET", "/")
-        st, res = self.req(
-            "POST",
-            "/api/account_server/v2/idp/token",
-            data={"grant_type": "password", "username": username, "password": password},
-            form=True,
-        )
-        if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
-            self.token = res["access_token"]
-            return True
+        last_diag = None
+        for ep in ("/api/account_server/v2/idp/token", "/idp/token", "/api/2/idp/token"):
+            st, res = self.req(
+                "POST",
+                ep,
+                data={"grant_type": "password", "username": username, "password": password},
+                form=True,
+            )
+            if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
+                self.token = res["access_token"]
+                return True, f"token via {ep}"
+            last_diag = (ep, st, res)
 
         st, res = self.req(
             "POST",
@@ -1291,10 +1505,11 @@ class CBClient:
         if st in (200, 201, 204):
             if isinstance(res, dict) and res.get("access_token"):
                 self.token = res["access_token"]
-            return True
+            return True, "session via /api/account_server/v1/login"
+        last_diag = ("/api/account_server/v1/login", st, res)
 
         basic = base64.b64encode(f"{username}:{password}".encode()).decode()
-        st, _ = self.req(
+        st, res = self.req(
             "GET",
             "/api/account_server/v2/users/me",
             extra_headers={"Authorization": f"Basic {basic}"},
@@ -1302,8 +1517,8 @@ class CBClient:
         if st == 200:
             self.token = None
             self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
-            return True
-        return False
+            return True, "Basic Auth"
+        return False, last_diag
 
 
 def extract_items(payload):
@@ -1323,19 +1538,27 @@ def run_cmd(cmd):
 
 cb = None
 active_url = None
+diag_log = []
 for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
     client = CBClient(cand_url)
+    if not client.wait_backend(timeout_sec=35):
+        diag_log.append(f"{cand_url}: бэкенд acronis_asm/ams не ответил (503/таймаут)")
+        continue
     for u, pw in (("root", srv_pass), (admin_user, admin_pass)):
-        if client.login(u, pw):
+        ok, info_msg = client.login(u, pw)
+        if ok:
             cb = client
             active_url = cand_url
-            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}'.", flush=True)
+            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}' ({info_msg}).", flush=True)
             break
+        diag_log.append(f"{cand_url} [{u}]: {info_msg}")
     if cb:
         break
 
 if not cb:
-    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877) ни по HTTP, ни по HTTPS.", flush=True)
+    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877):", flush=True)
+    for d in diag_log:
+        print(f"  - {d}", flush=True)
     sys.exit(1)
 
 st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
@@ -1680,6 +1903,7 @@ class CBClient:
         self.ctx = ssl._create_unverified_context()
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=self.ctx),
             urllib.request.HTTPHandler(),
             urllib.request.HTTPCookieProcessor(self.jar),
@@ -1728,17 +1952,29 @@ class CBClient:
         except Exception as e:
             return 0, {"error": str(e)}
 
-    def login(self, username: str, password: str) -> bool:
+    def wait_backend(self, timeout_sec: int = 40) -> bool:
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            st, _ = self.req("GET", "/api/account_server/v2/users/me")
+            if st in (200, 401, 403, 405):
+                return True
+            time.sleep(2)
+        return False
+
+    def login(self, username: str, password: str):
         self.req("GET", "/")
-        st, res = self.req(
-            "POST",
-            "/api/account_server/v2/idp/token",
-            data={"grant_type": "password", "username": username, "password": password},
-            form=True,
-        )
-        if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
-            self.token = res["access_token"]
-            return True
+        last_diag = None
+        for ep in ("/api/account_server/v2/idp/token", "/idp/token", "/api/2/idp/token"):
+            st, res = self.req(
+                "POST",
+                ep,
+                data={"grant_type": "password", "username": username, "password": password},
+                form=True,
+            )
+            if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
+                self.token = res["access_token"]
+                return True, f"token via {ep}"
+            last_diag = (ep, st, res)
 
         st, res = self.req(
             "POST",
@@ -1749,10 +1985,11 @@ class CBClient:
         if st in (200, 201, 204):
             if isinstance(res, dict) and res.get("access_token"):
                 self.token = res["access_token"]
-            return True
+            return True, "session via /api/account_server/v1/login"
+        last_diag = ("/api/account_server/v1/login", st, res)
 
         basic = base64.b64encode(f"{username}:{password}".encode()).decode()
-        st, _ = self.req(
+        st, res = self.req(
             "GET",
             "/api/account_server/v2/users/me",
             extra_headers={"Authorization": f"Basic {basic}"},
@@ -1760,8 +1997,8 @@ class CBClient:
         if st == 200:
             self.token = None
             self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
-            return True
-        return False
+            return True, "Basic Auth"
+        return False, last_diag
 
 
 def extract_items(payload):
@@ -1781,19 +2018,27 @@ def run_cmd(cmd):
 
 cb = None
 active_url = None
+diag_log = []
 for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
     client = CBClient(cand_url)
+    if not client.wait_backend(timeout_sec=35):
+        diag_log.append(f"{cand_url}: бэкенд acronis_asm/ams не ответил (503/таймаут)")
+        continue
     for u, pw in (("root", srv_pass), (admin_user, admin_pass)):
-        if client.login(u, pw):
+        ok, info_msg = client.login(u, pw)
+        if ok:
             cb = client
             active_url = cand_url
-            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}'.", flush=True)
+            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}' ({info_msg}).", flush=True)
             break
+        diag_log.append(f"{cand_url} [{u}]: {info_msg}")
     if cb:
         break
 
 if not cb:
-    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877) ни по HTTP, ни по HTTPS.", flush=True)
+    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877):", flush=True)
+    for d in diag_log:
+        print(f"  - {d}", flush=True)
     sys.exit(1)
 
 st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
@@ -2248,7 +2493,6 @@ PYEOF
         configure_cupsd_conf_file "yes"
         hist "nano /etc/cups/cupsd.conf"
 
-        # Настройка cups-pdf.conf, чтобы печать от удаленных пользователей не зависала из-за путей
         if [ -f /etc/cups/cups-pdf.conf ]; then
             sed -i -E 's|^[[:space:]]*#?[[:space:]]*Out[[:space:]]+.*|Out /var/spool/cups-pdf/${USER}|g' /etc/cups/cups-pdf.conf
             sed -i -E 's|^[[:space:]]*#?[[:space:]]*AnonDirName[[:space:]]+.*|AnonDirName /var/spool/cups-pdf/ANONYMOUS|g' /etc/cups/cups-pdf.conf
@@ -2351,7 +2595,6 @@ PYEOF
         elif [ -f /var/log/secure ]; then
             b_cfg=$'backend = auto\nlogpath = /var/log/secure'
         else
-            # В ALT Linux PAM-сообщения sshd могут писаться с _COMM=sshd без _SYSTEMD_UNIT=sshd.service
             b_cfg=$'backend = systemd\njournalmatch = _COMM=sshd'
         fi
 
@@ -2414,13 +2657,14 @@ EOF
         echo "${CB_ADMIN}:${CB_PASS}" | chpasswd >/dev/null 2>&1
         hist "passwd $CB_ADMIN"
 
-        iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || true
+        ensure_cb_firewall_and_hosts
 
         local srv_ok=0
         if is_cb_srv_active; then
             fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
-            log "Сервер управления Кибер Бэкап уже запущен (порт 9877), права и PAM синхронизированы."
+            start_cb_installed_units
+            wait_cb_api_ready "127.0.0.1" 35 || true
+            log "Сервер управления Кибер Бэкап запущен (порт 9877), службы, права и PAM синхронизированы."
             srv_ok=1
         else
             local inst; inst="$(acquire_cyberbackup_installer "HQ-SRV" || true)"
@@ -2606,10 +2850,8 @@ PYEOF
 
         apt_install cups cups-filters ghostscript >/dev/null 2>&1 || apt_install cups >/dev/null 2>&1 || true
 
-        # Настраиваем локальный cupsd.conf на HQ-CLI, чтобы веб-панель http://localhost:631 открывалась без блокировок
         configure_cupsd_conf_file "no"
 
-        # Разблокируем управление принтерами в GUI (Настройки -> Принтеры) и веб-панели для локальных и доменных пользователей
         local grp
         for grp in lpadmin sys wheel; do
             getent group "$grp" >/dev/null 2>&1 && {
@@ -2624,7 +2866,6 @@ PYEOF
         systemctl restart cups
         sleep 1
 
-        # Подбираем корректную модель/драйвер (вместо сырого 'Remote Printer')
         local cli_model="" cli_ppd=""
         cli_model="$(lpinfo -m 2>/dev/null | grep -iE 'everywhere|generic.*postscript|generic.*pdf|drv:///sample\.drv/generic\.ppd' | head -n 1 | awk '{print $1}' || true)"
         [ -z "$cli_model" ] && cli_ppd="$(find /usr/share/cups -iname '*generic*pdf*.ppd*' -o -iname '*cups-pdf*.ppd*' -o -iname '*postscript*.ppd*' 2>/dev/null | head -n 1 || true)"
@@ -2735,7 +2976,6 @@ PYEOF
         while [ "$attempt" -le 4 ]; do
             info "Попытка #${attempt} неверного входа с ${my_cli_ip} на ${target_u}@${srv_ip}:${ssh_p}..."
             if command -v sshpass >/dev/null 2>&1; then
-                # Важно: разрешаем keyboard-interactive, чтобы PAM на ALT Linux фиксировал неудачный ввод пароля!
                 sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                     -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
                     -o PreferredAuthentications=keyboard-interactive,password \
@@ -2751,7 +2991,6 @@ PYEOF
         done
 
         sleep 2
-        # Прямая проверка со стороны клиента HQ-CLI: во время бана TCP-подключение на порт 2027 блокируется iptables
         local port_blocked=0
         if ! timeout 3 bash -c "exec 3<>/dev/tcp/${srv_ip}/${ssh_p}" 2>/dev/null; then
             port_blocked=1
@@ -2932,8 +3171,7 @@ PYEOF
             BACKUP_DIR=$(ask "Каталог хранилища бэкапов" "$BACKUP_DIR")
             mkdir -p "$BACKUP_DIR" && chmod 777 "$BACKUP_DIR"
             hist "mkdir -p $BACKUP_DIR && chmod 777 $BACKUP_DIR"
-            iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851 -j ACCEPT 2>/dev/null || true
+            ensure_cb_firewall_and_hosts
 
             if is_cb_cli_active; then
                 st_cb="yes"
@@ -3019,7 +3257,17 @@ PYEOF
                 else
                     _fail "Задание 8: fail2ban не работает"
                 fi
-                is_cb_srv_active && _ok "Задание 9: Сервер Кибер Бэкап активен (порт 9877)" || _fail "Задание 9: Сервер Кибер Бэкап не отвечает на порту 9877"
+                if is_cb_srv_active; then
+                    local api_c
+                    api_c="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+                    if [[ "$api_c" =~ ^(200|401|403|405)$ ]]; then
+                        _ok "Задание 9: Сервер Кибер Бэкап и API активны (порт 9877, код=${api_c})"
+                    else
+                        _fail "Задание 9: Порт 9877 открыт, но бэкенд acronis_asm/ams отвечает кодом ${api_c}"
+                    fi
+                else
+                    _fail "Задание 9: Сервер Кибер Бэкап не отвечает на порту 9877"
+                fi
                 ;;
             HQ-CLI)
                 check_ad_user_on_cli "${TEST_IMPORTED_USER:-malexander}" && _ok "Задание 1: Вход импортированного пользователя работает" || _fail "Задание 1: Ошибка входа доменного пользователя"
@@ -3048,7 +3296,7 @@ PYEOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v11 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v12 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
