@@ -601,6 +601,8 @@ PYEOF
             return 1
         fi
 
+        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 >/dev/null 2>&1 || true
+
         while true; do
             if ! mountpoint -q "$ISO_MOUNT"; then
                 lsblk -o NAME,SIZE,TYPE,LABEL,MOUNTPOINTS 2>/dev/null || lsblk
@@ -640,7 +642,7 @@ PYEOF
                 hist "sed -i 's/\r$//' import.sh && chmod +x import.sh && ./import.sh"
                 (
                     cd "$work_imp" || exit 1
-                    printf 'users.csv\n' | ./import.sh 2>&1 || ./import.sh users.csv 2>&1 || true
+                    printf 'users.csv\n' | ./import.sh users.csv 2>&1 || true
                 )
                 after_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
                 diff_cnt=$((after_cnt - before_cnt))
@@ -697,8 +699,7 @@ PYEOF
             hist "ssh-keygen -t ed25519 -f $key_file -N \"\""
         fi
 
-        if [ ! -f "${ANSIBLE_DIR}/hosts" ] || ! grep -q "hq-srv" "${ANSIBLE_DIR}/hosts" || ! grep -q "hq-cli" "${ANSIBLE_DIR}/hosts"; then
-            cat > "${ANSIBLE_DIR}/ansible.cfg" <<EOF
+        cat > "${ANSIBLE_DIR}/ansible.cfg" <<EOF
 [defaults]
 inventory = ${ANSIBLE_DIR}/hosts
 host_key_checking = False
@@ -707,7 +708,7 @@ deprecation_warnings = False
 [ssh_connection]
 ssh_args = -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
 EOF
-            cat > "${ANSIBLE_DIR}/hosts" <<EOF
+        cat > "${ANSIBLE_DIR}/hosts" <<EOF
 [servers]
 hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${USER_HQ_SRV} ansible_port=${SSH_PORT_HQ_SRV}
 
@@ -718,8 +719,7 @@ hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${USER_HQ_CLI} ansible_port=${SSH_
 ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=${key_file}
 EOF
-            hist "nano ${ANSIBLE_DIR}/hosts"
-        fi
+        hist "nano ${ANSIBLE_DIR}/hosts"
 
         if ! (cd "$ANSIBLE_DIR" && ansible -o hq-srv:hq-cli -m ping >/dev/null 2>&1); then
             info "Рассылаю SSH-ключ через sshpass на HQ-SRV и HQ-CLI..."
@@ -786,12 +786,17 @@ EOF
     fix_cyberbackup_pam_and_perms() {
         local admin_user="${1:-irpoadmin}"
         local extra_user="${2:-sshuser}"
-        local pam_f grp u changed=0
+        local pam_f grp svc_u u changed=0
+
+        mkdir -p /etc/pam.d
 
         # 1. В ALT Linux нет common-auth / password-auth, используется system-auth (pam_tcb).
-        # Исправляем PAM-файлы Acronis/CyberBackup, чтобы разрешить вход root и администраторам.
-        for pam_f in /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
-            [ -f "$pam_f" ] || continue
+        # Явно создаем /etc/pam.d/acronisagent и перезаписываем все PAM-профили Acronis/CyberBackup,
+        # чтобы PAM не уходил в /etc/pam.d/other (pam_deny.so).
+        for pam_f in /etc/pam.d/acronisagent /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
+            case "$pam_f" in
+                *'*'*) continue ;;
+            esac
             cat > "$pam_f" <<'EOF'
 #%PAM-1.0
 auth     include  system-auth
@@ -799,10 +804,21 @@ account  include  system-auth
 password include  system-auth
 session  include  system-auth
 EOF
+            chmod 644 "$pam_f" 2>/dev/null || true
             changed=1
         done
 
-        # 2. Добавляем root, irpoadmin и sshuser во все группы acronis/cyber и wheel
+        # 2. В ALT Linux службы acronis_asm / acronis_ams работают от системного пользователя acronis/cyberbackup.
+        # Добавляем их в группы tcb и shadow, чтобы pam_tcb мог проверять пароли в /etc/tcb!
+        for svc_u in acronis cyberbackup cyberprotect; do
+            if id "$svc_u" >/dev/null 2>&1; then
+                getent group tcb >/dev/null 2>&1 && usermod -aG tcb "$svc_u" 2>/dev/null || true
+                getent group shadow >/dev/null 2>&1 && usermod -aG shadow "$svc_u" 2>/dev/null || true
+                changed=1
+            fi
+        done
+
+        # 3. Добавляем root, irpoadmin и sshuser во все группы acronis/cyber и wheel
         for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
             usermod -aG "$grp" root 2>/dev/null && changed=1 || true
             id "$admin_user" >/dev/null 2>&1 && usermod -aG "$grp" "$admin_user" 2>/dev/null || true
@@ -813,7 +829,7 @@ EOF
             id "$admin_user" >/dev/null 2>&1 && usermod -aG wheel "$admin_user" 2>/dev/null || true
         }
 
-        # 3. Если в конфигах Account Server / Access есть списки доступа, убеждаемся что root разрешен
+        # 4. Убираем блокировки pam_succeed_if из конфигов Account Server
         local acc_xml
         for acc_xml in /etc/Acronis/*.config /etc/Acronis/*/*.config /var/lib/Acronis/*/*.config; do
             [ -f "$acc_xml" ] || continue
@@ -824,6 +840,7 @@ EOF
         done
 
         if [ "$changed" -eq 1 ]; then
+            systemctl daemon-reload 2>/dev/null || true
             for u in $(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(acronis|cyber|asm|ams)' || true); do
                 systemctl restart "$u" 2>/dev/null || true
             done
@@ -839,7 +856,8 @@ EOF
     }
 
     start_cb_installed_units() {
-        local u
+        local u init_s
+        systemctl daemon-reload 2>/dev/null || true
         while read -r u; do
             [ -n "$u" ] || continue
             systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
@@ -849,6 +867,10 @@ EOF
                 | grep -iE '^(acronis|cyberprotect|cyberbackup|storageserver|storage_?node)' \
                 || true
         )
+        for init_s in /etc/rc.d/init.d/*acronis* /etc/rc.d/init.d/*cyber* /etc/init.d/*acronis* /etc/init.d/*cyber*; do
+            [ -x "$init_s" ] || continue
+            "$init_s" status >/dev/null 2>&1 || "$init_s" start >/dev/null 2>&1 || true
+        done
     }
 
     is_cb_agent_active() {
@@ -860,7 +882,7 @@ EOF
 
     is_cb_storage_active() {
         list_cb_running_units | grep -qiE '(asn|storage)' && return 0
-        ss -tln 2>/dev/null | grep -Eq '[:.](9850|9851)[[:space:]]' && return 0
+        ss -tln 2>/dev/null | grep -Eq '[:.](9850|9851|9852)[[:space:]]' && return 0
         pgrep -fi '[S]torageServer|[S]torageNode|storage[_-]server|acronis_asn|cyber.*asn|/StorageNode/' >/dev/null 2>&1 && return 0
         return 1
     }
@@ -1067,15 +1089,24 @@ EOF
 
             info "Синхронизирую PAM (system-auth) и группы доступа на HQ-SRV (${HQ_SRV_IP}) перед регистрацией..."
             run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" "sudo bash -s" <<'REMPAM'
-for pam_f in /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
-    [ -f "$pam_f" ] || continue
+mkdir -p /etc/pam.d
+for pam_f in /etc/pam.d/acronisagent /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
+    case "$pam_f" in *'*'*) continue ;; esac
     printf '#%%PAM-1.0\nauth     include  system-auth\naccount  include  system-auth\npassword include  system-auth\nsession  include  system-auth\n' > "$pam_f"
+    chmod 644 "$pam_f" 2>/dev/null || true
+done
+for svc_u in acronis cyberbackup cyberprotect; do
+    if id "$svc_u" >/dev/null 2>&1; then
+        getent group tcb >/dev/null 2>&1 && usermod -aG tcb "$svc_u" 2>/dev/null || true
+        getent group shadow >/dev/null 2>&1 && usermod -aG shadow "$svc_u" 2>/dev/null || true
+    fi
 done
 for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
     usermod -aG "$grp" root 2>/dev/null || true
     id irpoadmin >/dev/null 2>&1 && usermod -aG "$grp" irpoadmin 2>/dev/null || true
 done
 getent group wheel >/dev/null 2>&1 && usermod -aG wheel root 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
 for u in $(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE '(acronis|cyber|asm|ams)' || true); do
     systemctl restart "$u" 2>/dev/null || true
 done
@@ -1107,8 +1138,8 @@ REMPAM
             local reg_tool=""
             reg_tool="$(find /usr/lib /opt -maxdepth 5 -type f -name 'RegisterAgent' 2>/dev/null | head -n 1 || true)"
             if [ -n "$reg_tool" ] && [ -x "$reg_tool" ]; then
-                "$reg_tool" -o register -t cloud -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
-                "$reg_tool" -o register -t cloud -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
+                "$reg_tool" -o register -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
+                "$reg_tool" -o register -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
             fi
 
             while [ "$w" -lt 25 ]; do
@@ -1123,7 +1154,7 @@ REMPAM
             err "Службы агента или узла хранения Кибер Бэкап не обнаружены после автоустановки."
             info "Диагностика юнитов и портов:"
             systemctl list-units --all --no-pager 2>/dev/null | grep -iE 'acronis|cyber|storage' || true
-            ss -tlpn 2>/dev/null | grep -E '9850|9851|7780|9877' || true
+            ss -tlpn 2>/dev/null | grep -E '9850|9851|9852|7780|9877' || true
             return 1
         fi
     }
@@ -1307,7 +1338,6 @@ if not cb:
     print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877) ни по HTTP, ни по HTTPS.", flush=True)
     sys.exit(1)
 
-# Создаем подразделение (tenant/unit) irpo и назначаем администратора irpoadmin (если поддерживается API)
 st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
 if st_t == 200:
     tenants = extract_items(res_t)
@@ -1350,6 +1380,12 @@ for attempt in range(1, 8):
             break
     if sn_id:
         break
+    if attempt == 2:
+        cb.req(
+            "POST",
+            "/api/vault_manager/v1/storage_nodes",
+            data={"address": hq_cli_fqdn, "credentials": {"username": "root", "password": cli_pass}},
+        )
     if attempt < 7:
         time.sleep(2)
 
@@ -1594,6 +1630,15 @@ for sec in range(1, 31):
 print("[INFO] Задача копирования отправлена в очередь (проверьте каталог хранилища).", flush=True)
 PYEOF
             rc=$?
+            if [ "$rc" -eq 0 ]; then
+                sleep 2
+                local remote_ls=""
+                remote_ls="$(run_ssh "$cli_root_pass" "$SSH_PORT_HQ_CLI" "root@${HQ_CLI_IP}" "ls -lh '${BACKUP_DIR}' 2>/dev/null" 2>/dev/null || true)"
+                if [ -n "$remote_ls" ]; then
+                    info "Содержимое ${BACKUP_DIR} на HQ-CLI:"
+                    printf '%s\n' "$remote_ls"
+                fi
+            fi
         else
             HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
             SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
@@ -1793,6 +1838,12 @@ for attempt in range(1, 8):
             break
     if sn_id:
         break
+    if attempt == 2:
+        cb.req(
+            "POST",
+            "/api/vault_manager/v1/storage_nodes",
+            data={"address": hq_cli_fqdn, "credentials": {"username": "root", "password": cli_pass}},
+        )
     if attempt < 7:
         time.sleep(2)
 
@@ -2053,7 +2104,7 @@ PYEOF
     # =========================================================================
     task4_ca_hq_srv() {
         set_ctx "HQ-SRV:TASK4-CA"
-        apt_install openssl || return 1
+        apt_install openssl ca-certificates || return 1
 
         CA_DIR=$(ask "Каталог Центра сертификации" "$CA_DIR")
         CERT_DAYS=$(ask "Срок действия сертификатов серверов (дней)" "$CERT_DAYS")
@@ -2092,6 +2143,9 @@ EOF
 
         command cp -f "${CA_DIR}/ca.crt" /tmp/au-team-ca.crt && chmod 644 /tmp/au-team-ca.crt
         [ -d /var/www/html ] && { command cp -f "${CA_DIR}/ca.crt" /var/www/html/au-team-ca.crt && chmod 644 /var/www/html/au-team-ca.crt; }
+        mkdir -p /etc/pki/ca-trust/source/anchors
+        command cp -f "${CA_DIR}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt && chmod 644 /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        update-ca-trust 2>/dev/null || true
 
         openssl x509 -in "${CA_DIR}/web.crt" -noout -subject -dates -ext subjectAltName
         openssl x509 -in "${CA_DIR}/docker.crt" -noout -subject -dates -ext subjectAltName
@@ -2119,12 +2173,14 @@ EOF
 
         cat > /etc/default/atop <<EOF
 LOGOPTS=""
+INTERVAL=${ATOP_INTERVAL}
 LOGINTERVAL=${ATOP_INTERVAL}
 LOGGENERATIONS=${ATOP_GEN}
 LOGPATH=/var/log/atop
 EOF
-        [ -f /etc/sysconfig/atop ] && command cp -f /etc/default/atop /etc/sysconfig/atop
-        hist "nano /etc/default/atop"
+        mkdir -p /etc/sysconfig
+        command cp -f /etc/default/atop /etc/sysconfig/atop
+        hist "nano /etc/sysconfig/atop"
 
         systemctl daemon-reload
         systemctl enable --now atop >/dev/null 2>&1 || true
@@ -2168,11 +2224,11 @@ for k, v in (
     else:
         txt = f"{k} {v}\n" + txt
 
-txt = re.sub(r'^\s*AuthType\s+Default\b', '  AuthType None', txt, flags=re.M)
-txt = re.sub(r'^(\s*Require\s+user\s+@OWNER\s+@SYSTEM\b)', r'# \1', txt, flags=re.M)
+txt = re.sub(r'^\s*AuthType\s+\S+', '  AuthType None', txt, flags=re.M)
+txt = re.sub(r'^(\s*Require\s+user\s+.*)', r'# \1', txt, flags=re.M)
 
 if allow_remote:
-    for loc in ("<Location />", "<Location /printers>", "<Location /admin>"):
+    for loc in ("<Location />", "<Location /printers>", "<Location /admin>", "<Location /admin/conf>"):
         marker = f"{loc}\n  Order allow,deny\n  Allow all"
         if loc in txt and marker not in txt:
             txt = txt.replace(loc, marker)
@@ -2321,6 +2377,12 @@ EOF
         hist "systemctl enable --now fail2ban && fail2ban-client status sshd"
         sleep 2
 
+        if ! fail2ban-client status sshd >/dev/null 2>&1; then
+            sed -i 's/^filter = sshd\[mode=aggressive\]/filter = sshd/' /etc/fail2ban/jail.local
+            systemctl restart fail2ban
+            sleep 2
+        fi
+
         if command -v iptables >/dev/null 2>&1; then
             if ! iptables -S INPUT 2>/dev/null | grep -q 'f2b-sshd'; then
                 warn "Цепочка f2b-sshd не найдена в INPUT - перезапускаю fail2ban и проверяю iptables..."
@@ -2428,7 +2490,7 @@ EOF
         chown root:_nginx /etc/nginx/.htpasswd 2>/dev/null || chown root:nginx /etc/nginx/.htpasswd 2>/dev/null || true
         chmod 640 /etc/nginx/.htpasswd
 
-        mkdir -p /etc/nginx/ssl /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d
+        mkdir -p /etc/nginx/ssl /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/nginx/conf.d
         if [ ! -f /etc/nginx/ssl/web.crt ] || [ ! -f /etc/nginx/ssl/docker.crt ]; then
             info "Забираю сертификаты с HQ-SRV через sshpass..."
             local hq_target_ip="$HQ_SRV_IP"
@@ -2505,8 +2567,20 @@ server {
 }
 EOF
         ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
-        [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf && \
-            sed -i '/http[[:space:]]*{/a \    include /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/nginx.conf
+        if [ -f /etc/nginx/nginx.conf ] && ! grep -Eq 'sites-enabled\.d|conf\.d' /etc/nginx/nginx.conf; then
+            python3 - <<'PYEOF'
+p = "/etc/nginx/nginx.conf"
+with open(p, "r", encoding="utf-8", errors="replace") as f:
+    txt = f.read()
+idx = txt.rfind("}")
+if idx != -1:
+    txt = txt[:idx] + "    include /etc/nginx/sites-enabled.d/*.conf;\n" + txt[idx:]
+with open(p, "w", encoding="utf-8") as f:
+    f.write(txt)
+PYEOF
+        elif [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf && grep -q 'conf\.d' /etc/nginx/nginx.conf; then
+            ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/conf.d/proxy.conf
+        fi
         hist "nano /etc/nginx/sites-available.d/proxy.conf"
 
         if nginx -t; then
@@ -2609,9 +2683,14 @@ EOF
         command rm -f "$test_file" 2>/dev/null || true
 
         info "Результат отправки на печать: ${job_out:-нет вывода}"
-        sleep 2
-        local pending_jobs=""
-        pending_jobs="$(lpstat -o 2>/dev/null || true)"
+        local pending_jobs="" w_p=0
+        while [ "$w_p" -lt 10 ]; do
+            pending_jobs="$(lpstat -o 2>/dev/null || true)"
+            [ -z "$pending_jobs" ] && break
+            sleep 1
+            w_p=$((w_p + 1))
+        done
+
         if [ -n "$pending_jobs" ]; then
             warn "Задание ещё в очереди на HQ-CLI (проверьте ServerAlias * и DefaultEncryption Never на HQ-SRV):"
             printf '%s\n' "$pending_jobs"
@@ -2797,14 +2876,22 @@ EOF
             trust anchor "$ca_anchor" 2>/dev/null || true
             update-ca-trust
             hist "cp /tmp/au-team-ca.crt $ca_anchor && update-ca-trust"
-            local db
+            local db c9_file
+            mkdir -p /root/.pki/nssdb
+            certutil -N --empty-password -d sql:/root/.pki/nssdb 2>/dev/null || true
+            while read -r c9_file; do
+                [ -f "$c9_file" ] || continue
+                db="$(dirname "$c9_file")"
+                certutil -d sql:"$db" -D -n "AU-TEAM-CA" 2>/dev/null || true
+                certutil -d sql:"$db" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_anchor" 2>/dev/null || true
+            done < <(find /home /root -name "cert9.db" 2>/dev/null)
             while read -r db; do
                 [ -d "$db" ] || continue
                 certutil -d sql:"$db" -D -n "AU-TEAM-CA" 2>/dev/null || true
                 certutil -d sql:"$db" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_anchor" 2>/dev/null || true
             done < <(find /home /root -name "nssdb" -type d 2>/dev/null)
             st_ca="yes"
-            log "Корневой сертификат добавлен в систему и базу NSS браузера."
+            log "Корневой сертификат добавлен в систему и базы NSS браузеров (Firefox / Chromium)."
         else
             err "Не удалось получить ca.crt с HQ-SRV!"
         fi
@@ -2948,6 +3035,9 @@ EOF
                 else
                     _fail "Задание 9: Узел хранения Кибер Бэкап не активен"
                 fi
+                ;;
+            *)
+                _fail "Роль узла не определена по hostname ($(hostname -s 2>/dev/null || hostname)). Выберите нужный пункт в главном меню."
                 ;;
         esac
         [ "$issues" -eq 0 ] && log "Все проверки Модуля 3 на этом узле пройдены (0 ошибок)." || err "Обнаружено проблем: $issues"
