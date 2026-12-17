@@ -1096,19 +1096,40 @@ EOF
         done
     }
 
-    # Ожидание полной готовности внутренних служб за портом 9877 (устраняет HTTP 503)
+    # Ожидание полной готовности внутренних служб за портом 9877 (учитывает HTTP 301/302/303/307/308 редиректы)
     wait_cb_api_ready() {
         local host="$1" max_sec="${2:-45}"
-        local elapsed=0 code_http="000" code_https="000"
+        local elapsed=0 http_info="000|" https_info="000|"
+        local code_http="000" loc_http="" code_https="000" loc_https=""
+        local follow_http="000" follow_https="000"
         while [ "$elapsed" -lt "$max_sec" ]; do
-            code_http="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
-            code_https="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' "https://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+            http_info="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "http://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
+            code_http="${http_info%%|*}"; loc_http="${http_info#*|}"
+            https_info="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "https://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
+            code_https="${https_info%%|*}"; loc_https="${https_info#*|}"
+
             if [[ "$code_http" =~ ^(200|401|403|405)$ ]] || [[ "$code_https" =~ ^(200|401|403|405)$ ]]; then
                 log "API сервера управления (${host}:9877) готов (HTTP=${code_http}, HTTPS=${code_https})."
                 return 0
             fi
+
+            if [[ "$code_http" =~ ^(301|302|303|307|308)$ ]] || [[ "$code_https" =~ ^(301|302|303|307|308)$ ]]; then
+                if [[ "${loc_http,,}${loc_https,,}" != *"/error"* ]] && [[ "${loc_http,,}${loc_https,,}" != *"503"* ]]; then
+                    follow_http="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "http://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+                    follow_https="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "https://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+                    if [[ "$follow_http" =~ ^(200|301|302|303|307|308|401|403|405)$ ]] || [[ "$follow_https" =~ ^(200|301|302|303|307|308|401|403|405)$ ]]; then
+                        log "API/веб-консоль (${host}:9877) готовы (HTTP=${code_http}->${follow_http}, HTTPS=${code_https}->${follow_https})."
+                        return 0
+                    fi
+                    if [[ ! "$follow_http" =~ ^50[234]$ ]] && [[ ! "$follow_https" =~ ^50[234]$ ]]; then
+                        log "API/веб-консоль (${host}:9877) отвечают редиректом (HTTP=${code_http}${loc_http:+->$loc_http}, HTTPS=${code_https}${loc_https:+->$loc_https})."
+                        return 0
+                    fi
+                fi
+            fi
+
             if [ "$elapsed" -eq 0 ] || [ $((elapsed % 10)) -eq 0 ]; then
-                info "Ожидаю готовность бэкенда acronis_asm/ams на ${host}:9877 (сейчас HTTP=${code_http}, HTTPS=${code_https}, ${elapsed}/${max_sec}с)..."
+                info "Ожидаю готовность бэкенда acronis_asm/ams на ${host}:9877 (сейчас HTTP=${code_http}${loc_http:+->$loc_http}, HTTPS=${code_https}${loc_https:+->$loc_https}, ${elapsed}/${max_sec}с)..."
             fi
             sleep 2
             elapsed=$((elapsed + 2))
@@ -1489,9 +1510,17 @@ hq_srv_fqdn = f"hq-srv.{domain}"
 hq_cli_fqdn = f"hq-cli.{domain}"
 
 
+def is_html_payload(res) -> bool:
+    if isinstance(res, dict) and isinstance(res.get("raw"), str):
+        sample = res["raw"].lstrip().lower()
+        return sample.startswith("<!doctype html") or sample.startswith("<html") or "<html" in sample[:400]
+    return False
+
+
 class CBClient:
     def __init__(self, url: str):
         self.base_url = url.rstrip("/")
+        self.last_url = self.base_url
         self.ctx = ssl._create_unverified_context()
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
@@ -1528,6 +1557,7 @@ class CBClient:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with self.opener.open(request, timeout=20) as resp:
+                self.last_url = resp.geturl()
                 raw = resp.read().decode("utf-8", errors="replace")
                 if not raw.strip():
                     return resp.status, {}
@@ -1536,6 +1566,7 @@ class CBClient:
                 except json.JSONDecodeError:
                     return resp.status, {"raw": raw}
         except urllib.error.HTTPError as e:
+            self.last_url = e.geturl()
             raw = e.read().decode("utf-8", errors="replace")
             try:
                 return e.code, json.loads(raw)
@@ -1548,15 +1579,28 @@ class CBClient:
         deadline = time.time() + timeout_sec
         while time.time() < deadline:
             st, _ = self.req("GET", "/api/account_server/v2/users/me")
-            if st in (200, 401, 403, 405):
+            if st in (200, 301, 302, 303, 307, 308, 401, 403, 405):
                 return True
             time.sleep(2)
         return False
 
-    def login(self, username: str, password: str):
+    def align_scheme_from_root(self):
         self.req("GET", "/")
+        parsed = urllib.parse.urlparse(self.last_url or "")
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            target_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if parsed.hostname in ("127.0.0.1", "localhost", hq_srv_fqdn.lower(), "hq-srv"):
+                self.base_url = f"{parsed.scheme}://127.0.0.1:{target_port}"
+
+    def login(self, username: str, password: str):
+        self.align_scheme_from_root()
         last_diag = None
-        for ep in ("/api/account_server/v2/idp/token", "/idp/token", "/api/2/idp/token"):
+        for ep in (
+            "/api/account_server/v2/idp/token",
+            "/idp/token",
+            "/api/2/idp/token",
+            "/bc/idp/token",
+        ):
             st, res = self.req(
                 "POST",
                 ep,
@@ -1574,11 +1618,15 @@ class CBClient:
             data={"username": username, "password": password},
             form=False,
         )
-        if st in (200, 201, 204):
+        if st in (200, 201, 204) and not is_html_payload(res):
             if isinstance(res, dict) and res.get("access_token"):
                 self.token = res["access_token"]
-            return True, "session via /api/account_server/v1/login"
-        last_diag = ("/api/account_server/v1/login", st, res)
+            st_me, res_me = self.req("GET", "/api/account_server/v2/users/me")
+            if st_me == 200 and not is_html_payload(res_me):
+                return True, "session via /api/account_server/v1/login"
+            last_diag = ("/api/account_server/v1/login->me", st_me, res_me)
+        else:
+            last_diag = ("/api/account_server/v1/login", st, res)
 
         basic = base64.b64encode(f"{username}:{password}".encode()).decode()
         st, res = self.req(
@@ -1586,7 +1634,7 @@ class CBClient:
             "/api/account_server/v2/users/me",
             extra_headers={"Authorization": f"Basic {basic}"},
         )
-        if st == 200:
+        if st == 200 and not is_html_payload(res):
             self.token = None
             self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
             return True, "Basic Auth"
@@ -1611,7 +1659,7 @@ def run_cmd(cmd):
 cb = None
 active_url = None
 diag_log = []
-for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
+for cand_url in ("https://127.0.0.1:9877", "http://127.0.0.1:9877"):
     client = CBClient(cand_url)
     if not client.wait_backend(timeout_sec=35):
         diag_log.append(f"{cand_url}: бэкенд acronis_asm/ams не ответил (503/таймаут)")
@@ -1620,10 +1668,10 @@ for cand_url in ("http://127.0.0.1:9877", "https://127.0.0.1:9877"):
         ok, info_msg = client.login(u, pw)
         if ok:
             cb = client
-            active_url = cand_url
+            active_url = client.base_url
             print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}' ({info_msg}).", flush=True)
             break
-        diag_log.append(f"{cand_url} [{u}]: {info_msg}")
+        diag_log.append(f"{client.base_url} [{u}]: {info_msg}")
     if cb:
         break
 
@@ -2949,10 +2997,25 @@ PYEOF
                     _fail "Задание 8: fail2ban не работает"
                 fi
                 if is_cb_srv_active; then
-                    local api_c
-                    api_c="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+                    local api_info api_c api_loc api_follow
+                    api_info="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "http://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
+                    api_c="${api_info%%|*}"; api_loc="${api_info#*|}"
+                    if [ "$api_c" = "000" ]; then
+                        api_info="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "https://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
+                        api_c="${api_info%%|*}"; api_loc="${api_info#*|}"
+                    fi
                     if [[ "$api_c" =~ ^(200|401|403|405)$ ]]; then
                         _ok "Задание 9: Сервер Кибер Бэкап и API активны (порт 9877, код=${api_c})"
+                    elif [[ "$api_c" =~ ^(301|302|303|307|308)$ ]]; then
+                        api_follow="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+                        if [ "$api_follow" = "000" ]; then
+                            api_follow="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "https://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
+                        fi
+                        if [[ "$api_follow" =~ ^(200|301|302|303|307|308|401|403|405)$ ]] && [[ "${api_loc,,}" != *"/error"* ]] && [[ "${api_loc,,}" != *"503"* ]]; then
+                            _ok "Задание 9: Сервер Кибер Бэкап и API активны (порт 9877, код=${api_c}->${api_follow})"
+                        else
+                            _fail "Задание 9: Порт 9877 открыт, но редирект ${api_c} (${api_loc:-?}) ведет на код ${api_follow}"
+                        fi
                     else
                         _fail "Задание 9: Порт 9877 открыт, но бэкенд acronis_asm/ams отвечает кодом ${api_c}"
                     fi
@@ -2987,7 +3050,7 @@ PYEOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v12 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v13 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
