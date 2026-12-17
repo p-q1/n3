@@ -205,7 +205,76 @@ PYEOF
         upsert_hosts_entry "$BR_SRV_IP" "br-srv" "$DOMAIN"
     }
 
-    # --- Проверка пароля локально и удаленно (ALT Linux /etc/tcb + /etc/shadow + libcrypt) ---
+    # --- Разблокировка входа под root по SSH и локально в ALT Linux ---
+    unlock_root_ssh_local() {
+        local ssh_port="${1:-}"
+        usermod -U root >/dev/null 2>&1 || true
+        passwd -u root >/dev/null 2>&1 || true
+        case "$(getent passwd root 2>/dev/null | cut -d: -f7)" in
+            */nologin|*/false|"") usermod -s /bin/bash root >/dev/null 2>&1 || true ;;
+        esac
+
+        local sshd_cfg="/etc/openssh/sshd_config"
+        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
+        if [ -f "$sshd_cfg" ]; then
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]+' "$sshd_cfg"; then
+                sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*/PermitRootLogin yes/' "$sshd_cfg"
+            else
+                echo "PermitRootLogin yes" >> "$sshd_cfg"
+            fi
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]]+' "$sshd_cfg"; then
+                sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]].*/PasswordAuthentication yes/' "$sshd_cfg"
+            else
+                echo "PasswordAuthentication yes" >> "$sshd_cfg"
+            fi
+            if grep -Eq '^[[:space:]]*#?[[:space:]]*KbdInteractiveAuthentication[[:space:]]+' "$sshd_cfg"; then
+                sed -i -E 's/^[[:space:]]*#?[[:space:]]*KbdInteractiveAuthentication[[:space:]].*/KbdInteractiveAuthentication yes/' "$sshd_cfg"
+            fi
+            if [ -n "$ssh_port" ] && validate_port "$ssh_port"; then
+                ensure_iptables_tcp_accept "$ssh_port"
+            fi
+            if sshd -t >/dev/null 2>&1; then
+                systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+            fi
+        fi
+    }
+
+    unlock_root_ssh_remote() {
+        local ip="$1" ssh_port="$2" ssh_user="$3" ssh_pass="$4" target_port="${5:-22}"
+        local ssh_pw_b64
+        ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
+        run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
+            "if sudo -n true 2>/dev/null; then sudo bash -s -- '${target_port}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' bash -s -- '${target_port}'; fi" <<'REMUNLOCK' >/dev/null 2>&1 || true
+tport="$1"
+usermod -U root >/dev/null 2>&1 || true
+passwd -u root >/dev/null 2>&1 || true
+case "$(getent passwd root 2>/dev/null | cut -d: -f7)" in
+    */nologin|*/false|"") usermod -s /bin/bash root >/dev/null 2>&1 || true ;;
+esac
+cfg="/etc/openssh/sshd_config"
+[ -f "$cfg" ] || cfg="/etc/ssh/sshd_config"
+if [ -f "$cfg" ]; then
+    if grep -Eq '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]+' "$cfg"; then
+        sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*/PermitRootLogin yes/' "$cfg"
+    else
+        echo "PermitRootLogin yes" >> "$cfg"
+    fi
+    if grep -Eq '^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]]+' "$cfg"; then
+        sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]].*/PasswordAuthentication yes/' "$cfg"
+    else
+        echo "PasswordAuthentication yes" >> "$cfg"
+    fi
+    if command -v iptables >/dev/null 2>&1 && [ -n "$tport" ]; then
+        iptables -C INPUT -p tcp --dport "$tport" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$tport" -j ACCEPT 2>/dev/null || true
+    fi
+    if sshd -t >/dev/null 2>&1; then
+        systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+    fi
+fi
+REMUNLOCK
+    }
+
+    # --- Проверка пароля локально и удаленно (ALT Linux /etc/tcb + /etc/shadow + libcrypt + sudo/SSH) ---
     verify_local_user_password() {
         local user="$1" pass="$2"
         [ -n "$pass" ] || return 1
@@ -278,8 +347,10 @@ PYEOF
         local pw_b64 ssh_pw_b64
         pw_b64="$(printf '%s' "$target_pass" | base64 -w0 2>/dev/null || printf '%s' "$target_pass" | base64 | tr -d '\n')"
         ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
-        run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
-            "if sudo -n true 2>/dev/null; then sudo python3 - '${target_user}' '${pw_b64}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' python3 - '${target_user}' '${pw_b64}'; fi" <<'PYEOF'
+
+        # 1. Проверка через обычного SSH-пользователя + sudo на удаленной машине (не требует PermitRootLogin)
+        if run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
+            "if sudo -n true 2>/dev/null; then sudo python3 - '${target_user}' '${pw_b64}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' python3 - '${target_user}' '${pw_b64}'; fi" <<'PYEOF' >/dev/null 2>&1
 import base64, ctypes, os, sys
 
 user = sys.argv[1]
@@ -324,8 +395,12 @@ if not h or h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*")
 ok = check_crypt(pw, h)
 sys.exit(0 if ok else 1)
 PYEOF
-        local rc=$?
-        [ "$rc" -eq 0 ] && return 0
+        then
+            return 0
+        fi
+
+        # 2. Пробуем разблокировать root SSH на удаленной машине и проверить прямой вход
+        unlock_root_ssh_remote "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$ssh_port"
         if command -v sshpass >/dev/null 2>&1; then
             sshpass -p "$target_pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=4 -o PubkeyAuthentication=no \
@@ -337,6 +412,9 @@ PYEOF
 
     ask_verified_local_password() {
         local prompt="$1" user="$2" def_pass="$3" candidate=""
+        if [ "$user" = "root" ]; then
+            unlock_root_ssh_local "$(detect_local_ssh_port)"
+        fi
         if [ -n "$def_pass" ] && verify_local_user_password "$user" "$def_pass"; then
             candidate=$(ask_secret "$prompt" "$def_pass")
         else
@@ -357,6 +435,9 @@ PYEOF
 
     ask_verified_remote_password() {
         local prompt="$1" ip="$2" ssh_port="$3" ssh_user="$4" ssh_pass="$5" target_user="$6" def_pass="$7" candidate=""
+        if [ "$target_user" = "root" ]; then
+            unlock_root_ssh_remote "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$ssh_port"
+        fi
         if [ -n "$def_pass" ] && verify_remote_user_password "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$target_user" "$def_pass"; then
             candidate=$(ask_secret "$prompt" "$def_pass")
         else
@@ -654,12 +735,21 @@ ${ssh_user} ALL=(ALL) NOPASSWD: ALL
 EOF
         chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
 
+        usermod -U root >/dev/null 2>&1 || true
+        passwd -u root >/dev/null 2>&1 || true
+        case "$(getent passwd root 2>/dev/null | cut -d: -f7)" in
+            */nologin|*/false|"") usermod -s /bin/bash root >/dev/null 2>&1 || true ;;
+        esac
+
         local sshd_cfg="/etc/openssh/sshd_config"
         [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
         if [ -f "$sshd_cfg" ]; then
             grep -Eq '^[[:space:]]*#?[[:space:]]*Port[[:space:]]+' "$sshd_cfg" \
                 && sed -i -E "s/^[[:space:]]*#?[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "$sshd_cfg" \
                 || echo "Port ${ssh_port}" >> "$sshd_cfg"
+            grep -Eq '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]+' "$sshd_cfg" \
+                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*/PermitRootLogin yes/' "$sshd_cfg" \
+                || echo "PermitRootLogin yes" >> "$sshd_cfg"
             grep -Eq '^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]]+' "$sshd_cfg" \
                 && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]].*/PubkeyAuthentication yes/' "$sshd_cfg" \
                 || echo "PubkeyAuthentication yes" >> "$sshd_cfg"
@@ -687,7 +777,7 @@ EOF
         sleep 1
         if (systemctl is-active --quiet sshd 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null) \
             && ss -tln 2>/dev/null | grep -Eq "[:.]${ssh_port}[[:space:]]"; then
-            log "SSH + sshpass готовы: пользователь '${ssh_user}', порт ${ssh_port}."
+            log "SSH + sshpass готовы: пользователь '${ssh_user}' (и root разблокирован), порт ${ssh_port}."
             set_ctx "$prev_ctx"; return 0
         fi
         err "Служба sshd не слушает порт ${ssh_port}!"
@@ -1459,11 +1549,15 @@ REMPAM
 
         local srv_root_pass="" cli_root_pass=""
         if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
+            unlock_root_ssh_local "$SSH_PORT_HQ_SRV"
+            unlock_root_ssh_remote "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI" "$SSH_PASS" "$SSH_PORT_HQ_CLI"
             ROOT_PASS_HQ_SRV="$(ask_verified_local_password "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
-            ROOT_PASS_HQ_CLI="$(ask_verified_remote_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI" "$SSH_PASS" "root" "${ROOT_PASS_HQ_CLI:-$SSH_PASS}")"
+            ROOT_PASS_HQ_CLI="$(ask_verified_remote_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI" "$SSH_PASS" "root" "${ROOT_PASS_HQ_CLI:-$ROOT_PASS_HQ_SRV}")"
         else
+            unlock_root_ssh_remote "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "$SSH_PORT_HQ_SRV"
+            unlock_root_ssh_local "$SSH_PORT_HQ_CLI"
             ROOT_PASS_HQ_SRV="$(ask_verified_remote_password "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
-            ROOT_PASS_HQ_CLI="$(ask_verified_local_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "root" "${ROOT_PASS_HQ_CLI:-$SSH_PASS}")"
+            ROOT_PASS_HQ_CLI="$(ask_verified_local_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "root" "${ROOT_PASS_HQ_CLI:-$ROOT_PASS_HQ_SRV}")"
         fi
         srv_root_pass="$ROOT_PASS_HQ_SRV"
         cli_root_pass="$ROOT_PASS_HQ_CLI"
@@ -3050,7 +3144,7 @@ PYEOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v13 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v14 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
