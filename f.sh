@@ -43,7 +43,7 @@ mod3_main() {
     local CUPS_PRINTER="PDF"
     local CUPS_PRINTER_DESC="Virtual PDF Printer"
     local CUPS_PRINTER_LOC="HQ-SRV"
-    local F2B_SSH_PORT="2027" F2B_MAXRETRY="3" F2B_BANTIME="1m"
+    local F2B_SSH_PORT="2026" F2B_MAXRETRY="3" F2B_BANTIME="1m"
     local ANSIBLE_DIR="/etc/ansible" PC_INFO_DIR="/etc/ansible/PC-INFO"
     local BACKUP_DIR="/backup" CB_UNIT="irpo" CB_ADMIN="irpoadmin" CB_PASS="P@ssw0rd"
     local CB_VAULT_NAME="Backup" CB_PLAN_NAME="/etc_backup hq-srv" CB_BACKUP_SRC="/etc/"
@@ -54,7 +54,7 @@ mod3_main() {
 
     local SSH_PASS="P@ssw0rd"
     local ROOT_PASS_HQ_SRV="" ROOT_PASS_HQ_CLI=""
-    local SSH_PORT_HQ_SRV="2027" SSH_PORT_BR_SRV="2027" SSH_PORT_HQ_CLI="22" SSH_PORT_ISP="22"
+    local SSH_PORT_HQ_SRV="2026" SSH_PORT_BR_SRV="2027" SSH_PORT_HQ_CLI="22" SSH_PORT_ISP="22"
     local USER_HQ_SRV="sshuser" USER_BR_SRV="sshuser" USER_HQ_CLI="hq-cli" USER_ISP="net_admin"
 
     local ISO_DEV="/dev/sr0" ISO_MOUNT="/mnt/iso"
@@ -243,7 +243,7 @@ PYEOF
         local ip="$1" ssh_port="$2" ssh_user="$3" ssh_pass="$4" target_port="${5:-22}"
         local ssh_pw_b64
         ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
-        run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
+        timeout 12 run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
             "if sudo -n true 2>/dev/null; then sudo bash -s -- '${target_port}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' bash -s -- '${target_port}'; fi" <<'REMUNLOCK' >/dev/null 2>&1 || true
 tport="$1"
 usermod -U root >/dev/null 2>&1 || true
@@ -300,13 +300,6 @@ def get_hash(u):
     return None
 
 def check_crypt(password, salt_hash):
-    try:
-        import crypt
-        res = crypt.crypt(password, salt_hash)
-        if res is not None:
-            return res == salt_hash
-    except Exception:
-        pass
     for libname in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
         try:
             lib = ctypes.CDLL(libname)
@@ -317,6 +310,13 @@ def check_crypt(password, salt_hash):
                 return res.decode("utf-8", errors="replace") == salt_hash
         except Exception:
             continue
+    try:
+        import crypt
+        res = crypt.crypt(password, salt_hash)
+        if res is not None:
+            return res == salt_hash
+    except Exception:
+        pass
     return None
 
 h = get_hash(user)
@@ -333,8 +333,8 @@ PYEOF
         [ "$rc" -eq 0 ] && return 0
         if [ "$rc" -eq 2 ] && command -v sshpass >/dev/null 2>&1; then
             local lp; lp="$(detect_local_ssh_port)"
-            sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=3 -o PubkeyAuthentication=no \
+            timeout 5 sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
                 -o PreferredAuthentications=keyboard-interactive,password \
                 -p "$lp" "${user}@127.0.0.1" "true" >/dev/null 2>&1 && return 0
         fi
@@ -349,7 +349,7 @@ PYEOF
         ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
 
         # 1. Проверка через обычного SSH-пользователя + sudo на удаленной машине (не требует PermitRootLogin)
-        if run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
+        if timeout 10 run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
             "if sudo -n true 2>/dev/null; then sudo python3 - '${target_user}' '${pw_b64}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' python3 - '${target_user}' '${pw_b64}'; fi" <<'PYEOF' >/dev/null 2>&1
 import base64, ctypes, os, sys
 
@@ -370,13 +370,6 @@ def get_hash(u):
     return None
 
 def check_crypt(password, salt_hash):
-    try:
-        import crypt
-        res = crypt.crypt(password, salt_hash)
-        if res is not None:
-            return res == salt_hash
-    except Exception:
-        pass
     for libname in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
         try:
             lib = ctypes.CDLL(libname)
@@ -387,6 +380,13 @@ def check_crypt(password, salt_hash):
                 return res.decode("utf-8", errors="replace") == salt_hash
         except Exception:
             continue
+    try:
+        import crypt
+        res = crypt.crypt(password, salt_hash)
+        if res is not None:
+            return res == salt_hash
+    except Exception:
+        pass
     return None
 
 h = get_hash(user)
@@ -402,8 +402,8 @@ PYEOF
         # 2. Пробуем разблокировать root SSH на удаленной машине и проверить прямой вход
         unlock_root_ssh_remote "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$ssh_port"
         if command -v sshpass >/dev/null 2>&1; then
-            sshpass -p "$target_pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=4 -o PubkeyAuthentication=no \
+            timeout 6 sshpass -p "$target_pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
                 -o PreferredAuthentications=keyboard-interactive,password \
                 -p "$ssh_port" "${target_user}@${ip}" "true" >/dev/null 2>&1 && return 0
         fi
@@ -503,7 +503,7 @@ PYEOF
         echo "/var/tmp/cb_extract_$$"
     }
 
-    # --- Обертки sshpass для беспарольных операций ---
+    # --- Обертки sshpass с жесткими таймаутами (без зависаний на DROP) ---
     ensure_sshpass() {
         command -v sshpass >/dev/null 2>&1 || apt_install sshpass openssh-clients >/dev/null 2>&1 || true
     }
@@ -512,12 +512,14 @@ PYEOF
         local pass="$1" port="$2" target="$3"; shift 3
         ensure_sshpass
         if command -v sshpass >/dev/null 2>&1; then
-            sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -o PreferredAuthentications=keyboard-interactive,password,publickey \
+            timeout 15 sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
+                -o PreferredAuthentications=keyboard-interactive,password,publickey \
                 -p "$port" "$target" "$@"
         else
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -p "$port" "$target" "$@"
+            timeout 15 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
+                -p "$port" "$target" "$@"
         fi
     }
 
@@ -525,12 +527,14 @@ PYEOF
         local pass="$1" port="$2" dst="$3"; shift 3
         ensure_sshpass
         if command -v sshpass >/dev/null 2>&1; then
-            sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -o PreferredAuthentications=keyboard-interactive,password,publickey \
+            timeout 25 sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
+                -o PreferredAuthentications=keyboard-interactive,password,publickey \
                 -P "$port" "$@" "$dst"
         else
-            scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -P "$port" "$@" "$dst"
+            timeout 25 scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
+                -P "$port" "$@" "$dst"
         fi
     }
 
@@ -538,12 +542,14 @@ PYEOF
         local pass="$1" port="$2" src="$3" dst="$4"
         ensure_sshpass
         if command -v sshpass >/dev/null 2>&1; then
-            sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -o PreferredAuthentications=keyboard-interactive,password,publickey \
+            timeout 25 sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
+                -o PreferredAuthentications=keyboard-interactive,password,publickey \
                 -P "$port" "$src" "$dst"
         else
-            scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=8 -P "$port" "$src" "$dst"
+            timeout 25 scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
+                -P "$port" "$src" "$dst"
         fi
     }
 
@@ -567,8 +573,8 @@ PYEOF
 
     probe_ssh_port() {
         local ip="$1" pref="$2" p
-        for p in "$pref" 2027 2026 22; do
-            if timeout 1 bash -c "exec 3<>/dev/tcp/${ip}/${p}" 2>/dev/null; then
+        for p in "$pref" 2026 2027 22; do
+            if timeout 2 bash -c "exec 3<>/dev/tcp/${ip}/${p}" 2>/dev/null; then
                 exec 3<&- 3>&- 2>/dev/null || true
                 echo "$p"; return 0
             fi
@@ -1045,8 +1051,8 @@ EOF
         if ! (cd "$ANSIBLE_DIR" && ansible -o hq-srv:hq-cli -m ping >/dev/null 2>&1); then
             info "Рассылаю SSH-ключ через sshpass на HQ-SRV и HQ-CLI..."
             ensure_sshpass
-            sshpass -p "$SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${key_file}.pub" -p "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" 2>/dev/null || true
-            sshpass -p "$SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${key_file}.pub" -p "$SSH_PORT_HQ_CLI" "${USER_HQ_CLI}@${HQ_CLI_IP}" 2>/dev/null || true
+            timeout 12 sshpass -p "$SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i "${key_file}.pub" -p "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" 2>/dev/null || true
+            timeout 12 sshpass -p "$SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i "${key_file}.pub" -p "$SSH_PORT_HQ_CLI" "${USER_HQ_CLI}@${HQ_CLI_IP}" 2>/dev/null || true
         fi
 
         mountpoint -q "$ISO_MOUNT" || mount_iso_source "$ISO_DEV" 2>/dev/null || true
@@ -1186,7 +1192,6 @@ EOF
         done
     }
 
-    # Ожидание полной готовности внутренних служб за портом 9877 (учитывает HTTP 301/302/303/307/308 редиректы)
     wait_cb_api_ready() {
         local host="$1" max_sec="${2:-45}"
         local elapsed=0 http_info="000|" https_info="000|"
@@ -1541,7 +1546,7 @@ REMPAM
     }
 
     # =========================================================================
-    # Полная автонастройка веб-консоли Кибер Бэкап (HTTP/HTTPS + API + acrocmd)
+    # Полная автонастройка веб-консоли Кибер Бэкап (v15: фикс action:create + acrocmd)
     # =========================================================================
     configure_cyberbackup_web_console() {
         local prev_ctx="$LOG_CTX"
@@ -1848,6 +1853,7 @@ else:
         (
             "/api/vault_manager/v1/vaults",
             {
+                "action": "create",
                 "name": vault_name,
                 "type": "storage_node",
                 "storage_node_id": sn_id,
@@ -1860,16 +1866,7 @@ else:
         (
             "/api/vault_manager/v1/vaults",
             {
-                "name": vault_name,
-                "type": "storage_node",
-                "storage_node_id": sn_id,
-                "path": vault_path,
-                "credentials": {"username": "root", "password": cli_pass},
-            },
-        ),
-        (
-            "/api/vault_manager/v1/vaults",
-            {
+                "action": "create",
                 "name": vault_name,
                 "location": {
                     "type": "storage_node",
@@ -1881,10 +1878,10 @@ else:
             },
         ),
         (
-            "/api/vault_manager/v2/vaults",
+            "/api/vault_manager/v1/vaults",
             {
+                "action": "create",
                 "name": vault_name,
-                "type": "storage_node",
                 "url": f"bsp://{sn_addr}/{vault_name}",
                 "path": vault_path,
                 "storage_node_id": sn_id,
@@ -1908,12 +1905,14 @@ else:
         vault_errs.append((ep, st, res))
 
     if not vault_id and os.path.exists("/usr/sbin/acrocmd"):
+        _, help_out = run_cmd(["/usr/sbin/acrocmd", "create", "vault", "--help"])
+        loc_flag = "--vault" if "--vault" in help_out else ("--location" if "--location" in help_out else "--loc")
         rc_v, out_v = run_cmd([
             "/usr/sbin/acrocmd", "create", "vault",
             "--service=ams", "--host=127.0.0.1",
             f"--credentials=root,{srv_pass}",
             f"--name={vault_name}",
-            f"--loc=bsp://{sn_addr}/{vault_name}",
+            f"{loc_flag}=bsp://{sn_addr}/{vault_name}",
             f"--path={vault_path}",
             f"--vault_credentials=root,{cli_pass}",
         ])
@@ -1921,7 +1920,7 @@ else:
             rc_v, out_v = run_cmd([
                 "/usr/sbin/acrocmd", "create", "vault",
                 f"--name={vault_name}",
-                f"--loc=bsp://{sn_addr}/{vault_name}",
+                f"{loc_flag}=bsp://{sn_addr}/{vault_name}",
                 f"--path={vault_path}",
                 f"--credentials=root,{cli_pass}",
             ])
@@ -2557,11 +2556,18 @@ EOF
 
         mkdir -p /etc/nginx/ssl /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/nginx/conf.d
         if [ ! -f /etc/nginx/ssl/web.crt ] || [ ! -f /etc/nginx/ssl/docker.crt ]; then
-            info "Забираю сертификаты с HQ-SRV через sshpass..."
+            info "Забираю сертификаты с HQ-SRV через sshpass (с таймаутом, без зависаний)..."
             local hq_target_ip="$HQ_SRV_IP"
             if ! timeout 2 bash -c "exec 3<>/dev/tcp/${hq_target_ip}/${SSH_PORT_HQ_SRV}" 2>/dev/null; then
                 if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_RTR_EXT_IP}/${SSH_PORT_HQ_SRV}" 2>/dev/null; then
                     hq_target_ip="$HQ_RTR_EXT_IP"
+                else
+                    local probed_p
+                    probed_p="$(probe_ssh_port "$HQ_RTR_EXT_IP" "$SSH_PORT_HQ_SRV")"
+                    if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_RTR_EXT_IP}/${probed_p}" 2>/dev/null; then
+                        hq_target_ip="$HQ_RTR_EXT_IP"
+                        SSH_PORT_HQ_SRV="$probed_p"
+                    fi
                 fi
             fi
             exec 3<&- 3>&- 2>/dev/null || true
@@ -2569,18 +2575,24 @@ EOF
             SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
             USER_HQ_SRV=$(ask "SSH-пользователь HQ-SRV" "$USER_HQ_SRV")
 
-            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}" \
-                "sudo cp ${CA_DIR}/web.crt ${CA_DIR}/web.key ${CA_DIR}/docker.crt ${CA_DIR}/docker.key /tmp/ && sudo chmod 644 /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key" 2>/dev/null || true
-            local f
-            for f in web.crt web.key docker.crt docker.key; do
-                run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}:/tmp/${f}" "/etc/nginx/ssl/${f}" 2>/dev/null || true
-            done
-            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}" \
-                "sudo rm -f /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key" 2>/dev/null || true
+            if timeout 2 bash -c "exec 3<>/dev/tcp/${hq_target_ip}/${SSH_PORT_HQ_SRV}" 2>/dev/null; then
+                exec 3<&- 3>&- 2>/dev/null || true
+                run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}" \
+                    "sudo cp ${CA_DIR}/web.crt ${CA_DIR}/web.key ${CA_DIR}/docker.crt ${CA_DIR}/docker.key /tmp/ && sudo chmod 644 /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key" 2>/dev/null || true
+                local f
+                for f in web.crt web.key docker.crt docker.key; do
+                    run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}:/tmp/${f}" "/etc/nginx/ssl/${f}" 2>/dev/null || true
+                done
+                run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}" \
+                    "sudo rm -f /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key" 2>/dev/null || true
+            else
+                exec 3<&- 3>&- 2>/dev/null || true
+                warn "Порт ${hq_target_ip}:${SSH_PORT_HQ_SRV} недоступен (DROP/закрыт). Передайте сертификаты вручную с HQ-SRV на ISP или откройте DNAT."
+            fi
         fi
 
         if [ ! -f /etc/nginx/ssl/web.crt ] || [ ! -f /etc/nginx/ssl/docker.crt ]; then
-            err "Сертификаты /etc/nginx/ssl/web.crt и docker.crt не получены! Сначала выполните шаг на HQ-SRV."
+            err "Сертификаты /etc/nginx/ssl/web.crt и docker.crt не получены! Сначала выполните шаг на HQ-SRV (или отправьте файлы с HQ-SRV на ISP)."
             flush_clean_history
             print_summary "ISP" "SSH=${st_ssh}" "Nginx_HTTPS=no"
             return 1
@@ -2805,12 +2817,12 @@ PYEOF
         while [ "$attempt" -le 4 ]; do
             info "Попытка #${attempt} неверного входа с ${my_cli_ip} на ${target_u}@${srv_ip}:${ssh_p}..."
             if command -v sshpass >/dev/null 2>&1; then
-                sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                timeout 5 sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                     -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
                     -o PreferredAuthentications=keyboard-interactive,password \
                     -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
             else
-                timeout 3 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                timeout 5 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                     -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
                     -o PreferredAuthentications=keyboard-interactive,password \
                     -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
@@ -2910,8 +2922,8 @@ PYEOF
         fi
 
         info "Пользователь найден: $(id "$resolved_u")"
-        su - "$resolved_u" -c 'true' >/dev/null 2>&1 || true
-        who_out="$(su - "$resolved_u" -c 'id -un' 2>/dev/null | grep -vi 'Creating directory' | tail -n 1 | tr -d '\r' | xargs || true)"
+        su -s /bin/bash - "$resolved_u" -c 'true' >/dev/null 2>&1 || true
+        who_out="$(su -s /bin/bash - "$resolved_u" -c 'id -un' 2>/dev/null | grep -vi 'Creating directory' | tail -n 1 | tr -d '\r' | xargs || true)"
         hist "id ${resolved_u} && su - ${resolved_u} -c 'whoami && hostname'"
 
         if [ -n "$who_out" ] && [[ "${who_out,,}" == "${check_u,,}"* ]]; then
@@ -2987,17 +2999,8 @@ PYEOF
             TEST_IMPORTED_USER="$check_u"
         fi
 
-        # 4. Тест fail2ban на HQ-SRV с HQ-CLI (Задание 8)
-        set_ctx "HQ-CLI:TASK8-F2B-TEST"
-        SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
-        USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
-        if test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; then
-            st_f2b_test="yes"
-        else
-            case $? in 2) st_f2b_test="skip" ;; *) st_f2b_test="no" ;; esac
-        fi
-
-        # 5. Автоустановка Агента + Узла хранения + автонастройка веб-панели Кибер Бэкап (Задание 9)
+        # 4. Автоустановка Агента + Узла хранения + автонастройка веб-панели на HQ-SRV (Задание 9)
+        # Выполняется ДО теста fail2ban, чтобы бан не мешал регистрации узла!
         set_ctx "HQ-CLI:TASK9-CYBERBACKUP"
         if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (y/n)" "y")" = "y" ]; then
             clean_disk_for_cyberbackup
@@ -3020,14 +3023,24 @@ PYEOF
             fi
 
             if [ "$st_cb" = "yes" ]; then
-                if [ "$(ask_yn "Автоматически настроить веб-консоль Кибер Бэкап (подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и первый бэкап /etc/)? (y/n)" "y")" = "y" ]; then
+                if [ "$(ask_yn "Автоматически настроить веб-консоль Кибер Бэкап на HQ-SRV (подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и первый бэкап /etc/)? (y/n)" "y")" = "y" ]; then
                     configure_cyberbackup_web_console && st_cb_web="yes" || st_cb_web="no"
                 fi
             fi
         fi
 
+        # 5. Тест fail2ban на HQ-SRV с HQ-CLI (Задание 8) - в конце, чтобы не мешать регистрации
+        set_ctx "HQ-CLI:TASK8-F2B-TEST"
+        SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
+        USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
+        if test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; then
+            st_f2b_test="yes"
+        else
+            case $? in 2) st_f2b_test="skip" ;; *) st_f2b_test="no" ;; esac
+        fi
+
         flush_clean_history
-        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "F2B_Test=${st_f2b_test}" "CB_Node=${st_cb}" "CB_Web_Backup=${st_cb_web}"
+        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "CB_Node=${st_cb}" "CB_Web_Backup=${st_cb_web}" "F2B_Test=${st_f2b_test}"
         echo "Для демонстрации Задания 9 откройте в браузере: http://hq-srv.${DOMAIN}:9877 (или http://${HQ_SRV_IP}:9877)"
         echo "  Вход: root / <пароль root HQ-SRV> -> Хранилища резервных копий -> '${CB_VAULT_NAME}' -> архив 'hq-srv.${DOMAIN} - ${CB_PLAN_NAME}'"
     }
@@ -3144,7 +3157,7 @@ PYEOF
     # =========================================================================
     detect_environment; set_ctx "MENU"; clear
     echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v14 (без TUI)"
+    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v15 (без TUI)"
     echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
     echo "=================================================================="
     info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
@@ -3166,7 +3179,7 @@ PYEOF
             "HQ-SRV (SSH + УЦ + atop + CUPS + fail2ban + Кибер Бэкап)" \
             "ISP (SSH + Nginx Reverse Proxy + Basic Auth + HTTPS)" \
             "BR-SRV (SSH + Импорт пользователей + Ansible PC-INFO)" \
-            "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Тест F2B + Узел)" \
+            "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Узел + Тест F2B)" \
             "Настроить/перенастроить принтер на HQ-CLI (CUPS + драйвер)" \
             "Автонастройка хранилища и плана Кибер Бэкап (Задание 9)" \
             "Тест печати и fail2ban с HQ-CLI" \
