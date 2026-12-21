@@ -765,7 +765,6 @@ mod3_main() {
             return 1
         fi
 
-        # Reject HTML error pages when expecting raw script/guide file
         if head -n 5 "$body_file" | grep -qiE '<!doctype html|<html'; then
             rm -f "$hdr_file" "$body_file"
             return 1
@@ -970,7 +969,9 @@ EOF
             fi
             systemctl enable --now mysqld || systemctl enable --now mariadb || log_err "Failed to start MariaDB/MySQL service"
             sleep 2
-            mariadb -u root <<SQL || mysql -u root <<SQL || log_err "Failed to create database/user in MariaDB"
+            local db_cli="mariadb"
+            command -v mariadb >/dev/null 2>&1 || db_cli="mysql"
+            "$db_cli" -u root <<SQL || log_err "Failed to create database/user in MariaDB"
 CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
 CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}';
 ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}';
@@ -981,7 +982,7 @@ SQL
                 local cdump
                 cdump="$(mktemp /tmp/.mod3_dump_XXXXXX.sql)"
                 sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+/Id' "$found_dump" > "$cdump"
-                mariadb -u root "$HQ_DB_NAME" < "$cdump" || mysql -u root "$HQ_DB_NAME" < "$cdump" || \
+                "$db_cli" -u root "$HQ_DB_NAME" < "$cdump" || \
                     log_err "Failed to import SQL dump $found_dump into MariaDB"
                 rm -f "$cdump"
             fi
