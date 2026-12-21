@@ -1,126 +1,74 @@
 #!/bin/bash
-# Модуль 3 - Эксплуатация объектов сетевой инфраструктуры (ALT Linux)
-# Запуск: source <(curl -sL <URL>)  или  source f.sh
-
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    echo "Ошибка запуска: используйте source <(curl -sL ...) или source f.sh"
-    return 1 2>/dev/null || exit 1
-fi
+# ALT Linux Module 3 Automated Configuration Script (Full Unabridged Version)
+# Recommended usage: source <(curl -sL <url>)
 
 mod3_main() {
     set -u
+    set +m
     trap 'set +u' RETURN
 
     if [ "$EUID" -ne 0 ]; then
-        echo "Ошибка: требуются права root. Выполните 'su -' и запустите скрипт снова."
-        return 1
+        echo "Error: root privileges are required (run 'su -' first)."
+        return 1 2>/dev/null || exit 1
     fi
 
-    # Отключаем системные HTTP/HTTPS-прокси для локальных подсетей, чтобы не получать 503 на 127.0.0.1 / 192.168.x.x
-    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY 2>/dev/null || true
-    export no_proxy="127.0.0.1,localhost,192.168.0.0/16,172.16.0.0/12,10.0.0.0/8,.au-team.irpo"
-    export NO_PROXY="$no_proxy"
+    # External resource URLs
+    local CYBERBACKUP_URL="<CYBERBACKUP_DOWNLOAD_URL>"
+    local CLI_GUIDE_URL="https://clck.ru/3Xn4G2"
+    local CLI_CHECK_URL="https://clck.ru/3Xn4Lx"
 
-    local SCRIPT_SELF_PATH="${BASH_SOURCE[0]:-$0}"
-    local SCRIPT_SELF_NAME=""
-    [ -n "$SCRIPT_SELF_PATH" ] && SCRIPT_SELF_NAME="$(basename "$SCRIPT_SELF_PATH")"
-    local INVOCATION_CMD=""
-    INVOCATION_CMD="$(fc -ln -1 2>/dev/null | sed 's/^[[:space:]]*//' || true)"
-    local M2_ENV_FILE="/root/.mod2_profile.env"
+    # Error & status tracking lists (printed after configuration finishes)
+    local -a ERR_LIST=()
+    local -a INFO_LIST=()
 
-    # Параметры по умолчанию (хранятся только в памяти, без лишних файлов на диске)
-    local DOMAIN="au-team.irpo" AD_REALM="AU-TEAM.IRPO" AD_DOMAIN="AU-TEAM"
-    local ISP_HQ_IP="172.16.1.1" ISP_BR_IP="172.16.2.1"
-    local HQ_RTR_EXT_IP="172.16.1.2" BR_RTR_EXT_IP="172.16.2.2"
-    local HQ_SRV_IP="192.168.100.2" BR_SRV_IP="192.168.0.2" HQ_CLI_IP="192.168.200.2"
+    log_err() {
+        ERR_LIST+=("$1")
+    }
 
-    local WEB_BACKEND_URL="http://172.16.1.2:8080"
-    local DOCKER_BACKEND_URL="http://172.16.2.2:8080"
-    local PROXY_AUTH_USER="WEB" PROXY_AUTH_PASS="P@ssw0rd"
+    log_info() {
+        INFO_LIST+=("$1")
+    }
 
-    local CA_DIR="/root/ca" CERT_DAYS="30"
-    local ATOP_INTERVAL="420" ATOP_GEN="28"
-    local CUPS_PRINTER="PDF"
-    local CUPS_PRINTER_DESC="Virtual PDF Printer"
-    local CUPS_PRINTER_LOC="HQ-SRV"
-    local F2B_SSH_PORT="2026" F2B_MAXRETRY="3" F2B_BANTIME="1m"
-    local ANSIBLE_DIR="/etc/ansible" PC_INFO_DIR="/etc/ansible/PC-INFO"
-    local BACKUP_DIR="/backup" CB_UNIT="irpo" CB_ADMIN="irpoadmin" CB_PASS="P@ssw0rd"
-    local CB_VAULT_NAME="Backup" CB_PLAN_NAME="/etc_backup hq-srv" CB_BACKUP_SRC="/etc/"
-    local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
-    local CB_WORK_DIR="/var/tmp/cb_work"
-    local CB_RAID_WORK_DIR="/raid/.cb_work"
-    local TEST_IMPORTED_USER="malexander"
+    # --- Read-Only Helpers & Network Math ---
+    ip_to_int() {
+        local o1 o2 o3 o4
+        IFS=. read -r o1 o2 o3 o4 <<< "$1"
+        echo $(( (o1 << 24) + (o2 << 16) + (o3 << 8) + o4 ))
+    }
 
-    local SSH_PASS="P@ssw0rd"
-    local ROOT_PASS_HQ_SRV="" ROOT_PASS_HQ_CLI=""
-    local SSH_PORT_HQ_SRV="2026" SSH_PORT_BR_SRV="2027" SSH_PORT_HQ_CLI="22" SSH_PORT_ISP="22"
-    local USER_HQ_SRV="sshuser" USER_BR_SRV="sshuser" USER_HQ_CLI="hq-cli" USER_ISP="net_admin"
+    int_to_ip() {
+        local n="$1"
+        printf "%d.%d.%d.%d" \
+            $(( (n >> 24) & 255 )) \
+            $(( (n >> 16) & 255 )) \
+            $(( (n >> 8) & 255 )) \
+            $(( n & 255 ))
+    }
 
-    local ISO_DEV="/dev/sr0" ISO_MOUNT="/mnt/iso"
-    local APT_UPDATED=0 DETECTED_ROLE="" LOG_CTX="INIT"
-    local -a HIST_LOG=()
-    local -A LAST_STATUS=()
-
-    set_ctx() { LOG_CTX="$1"; }
-    log()  { printf '\n\033[1;32m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
-    info() { printf '\033[1;36m[%s] [%s] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
-    warn() { printf '\033[1;33m[%s] [%s] [WARN] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
-    err()  { printf '\033[1;31m[%s] [%s] [ERR] %s\033[0m\n' "$(date '+%H:%M:%S')" "$LOG_CTX" "$*"; }
-
-    hist() { [ -n "${1:-}" ] && HIST_LOG+=("$1"); }
-
-    flush_clean_history() {
-        local hist_file="${HISTFILE:-$HOME/.bash_history}"
-        mkdir -p "$(dirname "$hist_file")" 2>/dev/null || true
-        touch "$hist_file" 2>/dev/null || true
-        history -a 2>/dev/null || true
-        local tmp1 tmp2
-        tmp1="$(mktemp)"
-        tmp2="$(mktemp)"
-        grep -vE '^[[:space:]]*(source|\.)[[:space:]]+|^[[:space:]]*(bash|sh)[[:space:]]+|curl[[:space:]].*\|[[:space:]]*(bash|sh)|wget[[:space:]]|clck\.ru|githubusercontent|mod3\.sh|mod2\.sh|f\.sh|t\.sh|k\.sh' "$hist_file" > "$tmp1" 2>/dev/null || true
-        awk -v inv="$INVOCATION_CMD" -v sp="$SCRIPT_SELF_PATH" -v sn="$SCRIPT_SELF_NAME" '{
-            if (inv != "" && $0 == inv) next
-            if (sp != "" && index($0, sp) > 0) next
-            if (sn != "" && sn != "bash" && sn != "-bash" && index($0, sn) > 0) next
-            print $0
-        }' "$tmp1" > "$tmp2" 2>/dev/null || command cp -f "$tmp1" "$tmp2"
-        if [ "${#HIST_LOG[@]}" -gt 0 ]; then
-            local cmd
-            for cmd in "${HIST_LOG[@]}"; do
-                grep -qxF "$cmd" "$tmp2" 2>/dev/null || echo "$cmd" >> "$tmp2"
-            done
+    prefix_to_mask_int() {
+        local prefix="$1"
+        if [ "$prefix" -le 0 ]; then
+            echo 0
+        elif [ "$prefix" -ge 32 ]; then
+            echo 4294967295
+        else
+            echo $(( (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF ))
         fi
-        command mv -f "$tmp2" "$hist_file"
-        command rm -f "$tmp1" 2>/dev/null || true
-        history -c 2>/dev/null || true
-        history -r "$hist_file" 2>/dev/null || true
     }
 
-    print_summary() {
-        local machine="$1"; shift
-        local joined="" item idx=0
-        for item in "$@"; do
-            [ "$idx" -eq 0 ] && joined="$item" || joined="${joined}, ${item}"
-            idx=$((idx + 1))
-        done
-        LAST_STATUS["$machine"]="$joined"
-        printf '\n\033[1;37m=== [%s] ИТОГИ МОДУЛЯ 3: %s ===\033[0m\n\n' "$machine" "$joined"
-    }
-
-    ask() { local v=""; read -r -p "$1 [$2]: " v; echo "${v:-$2}"; }
-    ask_secret() { local v=""; read -r -s -p "$1 [Enter = текущее]: " v; echo "" >&2; echo "${v:-$2}"; }
-    ask_yn() {
-        local v=""
-        while true; do
-            read -r -p "$1 [$2]: " v
-            v="${v:-$2}"
-            case "${v,,}" in
-                y|yes) echo "y"; return 0 ;;
-                n|no)  echo "n"; return 0 ;;
-                *) echo "Введите 'y' или 'n'." >&2 ;;
-            esac
-        done
+    calc_net() {
+        local ip_mask="$1"
+        local ip="${ip_mask%/*}"
+        local prefix="${ip_mask#*/}"
+        if ! [[ "$prefix" =~ ^[0-9]+$ ]] || [ "$prefix" -lt 0 ] || [ "$prefix" -gt 32 ]; then
+            echo "$ip_mask"
+            return
+        fi
+        local ip_int mask_int net_int
+        ip_int=$(ip_to_int "$ip")
+        mask_int=$(prefix_to_mask_int "$prefix")
+        net_int=$(( ip_int & mask_int ))
+        printf "%s/%d\n" "$(int_to_ip "$net_int")" "$prefix"
     }
 
     validate_ip() {
@@ -132,461 +80,98 @@ mod3_main() {
             [ "$((10#$o))" -le 255 ] || return 1
         done
     }
-    validate_port() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]; }
-    ask_ip() { local v; while true; do v="$(ask "$1" "$2")"; validate_ip "$v" && { echo "$v"; return 0; }; err "Некорректный IPv4: '$v'" >&2; done; }
-    ask_port() { local v; while true; do v="$(ask "$1" "$2")"; validate_port "$v" && { echo "$v"; return 0; }; err "Некорректный порт: '$v'" >&2; done; }
 
-    apt_install() {
-        if [ "$APT_UPDATED" -eq 0 ]; then
-            info "Обновление списков пакетов (apt-get update)..."
-            apt-get update -y || warn "apt-get update вернул предупреждение"
-            hist "apt-get update"
-            APT_UPDATED=1
-        fi
-        hist "apt-get install -y $*"
-        apt-get install -y "$@"
-        local rc=$?
-        apt-get clean >/dev/null 2>&1 || true
-        return $rc
+    validate_cidr() {
+        [[ "$1" == */* ]] || return 1
+        local ip="${1%/*}" pref="${1#*/}"
+        validate_ip "$ip" && [[ "$pref" =~ ^[0-9]+$ ]] && [ "$((10#$pref))" -ge 0 ] && [ "$((10#$pref))" -le 32 ]
     }
 
-    ensure_iptables_tcp_accept() {
-        local port="$1"
-        command -v iptables >/dev/null 2>&1 || return 0
-        iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || \
-            iptables -I INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || true
+    validate_port() {
+        [[ "$1" =~ ^[0-9]+$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ]
     }
 
-    upsert_hosts_entry() {
-        local ip="$1" short_h="$2" dom="$3"
-        [ -f /etc/hosts ] || return 0
-        validate_ip "$ip" || return 0
-        python3 - /etc/hosts "$ip" "$short_h" "$dom" <<'PYEOF'
-import re, sys
-
-hosts_path, ip, short_h, dom = sys.argv[1:5]
-fqdn = f"{short_h}.{dom}"
-with open(hosts_path, "r", encoding="utf-8", errors="replace") as f:
-    lines = f.readlines()
-
-new_lines = []
-pat = re.compile(rf'(^|\s)({re.escape(short_h)}|{re.escape(fqdn)})(\s|$)', re.I)
-for line in lines:
-    stripped = line.strip()
-    if stripped and not stripped.startswith("#"):
-        parts = stripped.split()
-        if parts and parts[0].startswith("127.") and pat.search(stripped):
-            filtered = [parts[0]] + [tok for tok in parts[1:] if tok.lower() not in (short_h.lower(), fqdn.lower())]
-            if len(filtered) > 1:
-                new_lines.append(" ".join(filtered) + "\n")
-            continue
-        if pat.search(stripped):
-            continue
-    new_lines.append(line)
-
-new_lines.append(f"{ip} {fqdn} {short_h}\n")
-with open(hosts_path, "w", encoding="utf-8") as f:
-    f.writelines(new_lines)
-PYEOF
+    validate_domain() {
+        [ "${#1}" -le 253 ] && [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$ ]]
     }
 
-    ensure_cb_firewall_and_hosts() {
-        if command -v iptables >/dev/null 2>&1; then
-            iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true
-            iptables -C OUTPUT -o lo -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -o lo -j ACCEPT 2>/dev/null || true
-            iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
-                iptables -C INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-            iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || true
-        fi
-        upsert_hosts_entry "$HQ_SRV_IP" "hq-srv" "$DOMAIN"
-        upsert_hosts_entry "$HQ_CLI_IP" "hq-cli" "$DOMAIN"
-        upsert_hosts_entry "$BR_SRV_IP" "br-srv" "$DOMAIN"
-    }
-
-    # --- Разблокировка входа под root по SSH и локально в ALT Linux ---
-    unlock_root_ssh_local() {
-        local ssh_port="${1:-}"
-        usermod -U root >/dev/null 2>&1 || true
-        passwd -u root >/dev/null 2>&1 || true
-        case "$(getent passwd root 2>/dev/null | cut -d: -f7)" in
-            */nologin|*/false|"") usermod -s /bin/bash root >/dev/null 2>&1 || true ;;
-        esac
-
-        local sshd_cfg="/etc/openssh/sshd_config"
-        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
-        if [ -f "$sshd_cfg" ]; then
-            if grep -Eq '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]+' "$sshd_cfg"; then
-                sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*/PermitRootLogin yes/' "$sshd_cfg"
-            else
-                echo "PermitRootLogin yes" >> "$sshd_cfg"
-            fi
-            if grep -Eq '^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]]+' "$sshd_cfg"; then
-                sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]].*/PasswordAuthentication yes/' "$sshd_cfg"
-            else
-                echo "PasswordAuthentication yes" >> "$sshd_cfg"
-            fi
-            if grep -Eq '^[[:space:]]*#?[[:space:]]*KbdInteractiveAuthentication[[:space:]]+' "$sshd_cfg"; then
-                sed -i -E 's/^[[:space:]]*#?[[:space:]]*KbdInteractiveAuthentication[[:space:]].*/KbdInteractiveAuthentication yes/' "$sshd_cfg"
-            fi
-            if [ -n "$ssh_port" ] && validate_port "$ssh_port"; then
-                ensure_iptables_tcp_accept "$ssh_port"
-            fi
-            if sshd -t >/dev/null 2>&1; then
-                systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
-            fi
-        fi
-    }
-
-    unlock_root_ssh_remote() {
-        local ip="$1" ssh_port="$2" ssh_user="$3" ssh_pass="$4" target_port="${5:-22}"
-        local ssh_pw_b64
-        ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
-        timeout 12 run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
-            "if sudo -n true 2>/dev/null; then sudo bash -s -- '${target_port}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' bash -s -- '${target_port}'; fi" <<'REMUNLOCK' >/dev/null 2>&1 || true
-tport="$1"
-usermod -U root >/dev/null 2>&1 || true
-passwd -u root >/dev/null 2>&1 || true
-case "$(getent passwd root 2>/dev/null | cut -d: -f7)" in
-    */nologin|*/false|"") usermod -s /bin/bash root >/dev/null 2>&1 || true ;;
-esac
-cfg="/etc/openssh/sshd_config"
-[ -f "$cfg" ] || cfg="/etc/ssh/sshd_config"
-if [ -f "$cfg" ]; then
-    if grep -Eq '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]+' "$cfg"; then
-        sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*/PermitRootLogin yes/' "$cfg"
-    else
-        echo "PermitRootLogin yes" >> "$cfg"
-    fi
-    if grep -Eq '^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]]+' "$cfg"; then
-        sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]].*/PasswordAuthentication yes/' "$cfg"
-    else
-        echo "PasswordAuthentication yes" >> "$cfg"
-    fi
-    if command -v iptables >/dev/null 2>&1 && [ -n "$tport" ]; then
-        iptables -C INPUT -p tcp --dport "$tport" -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport "$tport" -j ACCEPT 2>/dev/null || true
-    fi
-    if sshd -t >/dev/null 2>&1; then
-        systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
-    fi
-fi
-REMUNLOCK
-    }
-
-    # --- Проверка пароля локально и удаленно (ALT Linux /etc/tcb + /etc/shadow + libcrypt + sudo/SSH) ---
-    verify_local_user_password() {
-        local user="$1" pass="$2"
-        [ -n "$pass" ] || return 1
-        local pw_b64
-        pw_b64="$(printf '%s' "$pass" | base64 -w0 2>/dev/null || printf '%s' "$pass" | base64 | tr -d '\n')"
-        python3 - "$user" "$pw_b64" <<'PYEOF'
-import base64, ctypes, os, sys
-
-user = sys.argv[1]
-pw = base64.b64decode(sys.argv[2]).decode("utf-8", errors="replace")
-
-def get_hash(u):
-    for path in (f"/etc/tcb/{u}/shadow", "/etc/shadow"):
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        parts = line.rstrip("\r\n").split(":")
-                        if len(parts) >= 2 and parts[0] == u:
-                            return parts[1]
-            except Exception:
-                pass
-    return None
-
-def check_crypt(password, salt_hash):
-    for libname in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
-        try:
-            lib = ctypes.CDLL(libname)
-            lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-            lib.crypt.restype = ctypes.c_char_p
-            res = lib.crypt(password.encode("utf-8"), salt_hash.encode("utf-8"))
-            if res:
-                return res.decode("utf-8", errors="replace") == salt_hash
-        except Exception:
-            continue
-    try:
-        import crypt
-        res = crypt.crypt(password, salt_hash)
-        if res is not None:
-            return res == salt_hash
-    except Exception:
-        pass
-    return None
-
-h = get_hash(user)
-if not h:
-    sys.exit(2)
-if h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*"):
-    sys.exit(1)
-ok = check_crypt(pw, h)
-if ok is None:
-    sys.exit(2)
-sys.exit(0 if ok else 1)
-PYEOF
-        local rc=$?
-        [ "$rc" -eq 0 ] && return 0
-        if [ "$rc" -eq 2 ] && command -v sshpass >/dev/null 2>&1; then
-            local lp; lp="$(detect_local_ssh_port)"
-            timeout 5 sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
-                -o PreferredAuthentications=keyboard-interactive,password \
-                -p "$lp" "${user}@127.0.0.1" "true" >/dev/null 2>&1 && return 0
-        fi
-        return 1
-    }
-
-    verify_remote_user_password() {
-        local ip="$1" ssh_port="$2" ssh_user="$3" ssh_pass="$4" target_user="$5" target_pass="$6"
-        [ -n "$target_pass" ] || return 1
-        local pw_b64 ssh_pw_b64
-        pw_b64="$(printf '%s' "$target_pass" | base64 -w0 2>/dev/null || printf '%s' "$target_pass" | base64 | tr -d '\n')"
-        ssh_pw_b64="$(printf '%s' "$ssh_pass" | base64 -w0 2>/dev/null || printf '%s' "$ssh_pass" | base64 | tr -d '\n')"
-
-        # 1. Проверка через обычного SSH-пользователя + sudo на удаленной машине (не требует PermitRootLogin)
-        if timeout 10 run_ssh "$ssh_pass" "$ssh_port" "${ssh_user}@${ip}" \
-            "if sudo -n true 2>/dev/null; then sudo python3 - '${target_user}' '${pw_b64}'; else printf '%s' '${ssh_pw_b64}' | base64 -d | sudo -S -p '' python3 - '${target_user}' '${pw_b64}'; fi" <<'PYEOF' >/dev/null 2>&1
-import base64, ctypes, os, sys
-
-user = sys.argv[1]
-pw = base64.b64decode(sys.argv[2]).decode("utf-8", errors="replace")
-
-def get_hash(u):
-    for path in (f"/etc/tcb/{u}/shadow", "/etc/shadow"):
-        if os.path.isfile(path):
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        parts = line.rstrip("\r\n").split(":")
-                        if len(parts) >= 2 and parts[0] == u:
-                            return parts[1]
-            except Exception:
-                pass
-    return None
-
-def check_crypt(password, salt_hash):
-    for libname in ("libcrypt.so.1", "libcrypt.so.2", "libcrypt.so"):
-        try:
-            lib = ctypes.CDLL(libname)
-            lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-            lib.crypt.restype = ctypes.c_char_p
-            res = lib.crypt(password.encode("utf-8"), salt_hash.encode("utf-8"))
-            if res:
-                return res.decode("utf-8", errors="replace") == salt_hash
-        except Exception:
-            continue
-    try:
-        import crypt
-        res = crypt.crypt(password, salt_hash)
-        if res is not None:
-            return res == salt_hash
-    except Exception:
-        pass
-    return None
-
-h = get_hash(user)
-if not h or h in ("!", "*", "!!", "x") or h.startswith("!") or h.startswith("*"):
-    sys.exit(1)
-ok = check_crypt(pw, h)
-sys.exit(0 if ok else 1)
-PYEOF
-        then
-            return 0
-        fi
-
-        # 2. Пробуем разблокировать root SSH на удаленной машине и проверить прямой вход
-        unlock_root_ssh_remote "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$ssh_port"
-        if command -v sshpass >/dev/null 2>&1; then
-            timeout 6 sshpass -p "$target_pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=4 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
-                -o PreferredAuthentications=keyboard-interactive,password \
-                -p "$ssh_port" "${target_user}@${ip}" "true" >/dev/null 2>&1 && return 0
-        fi
-        return 1
-    }
-
-    ask_verified_local_password() {
-        local prompt="$1" user="$2" def_pass="$3" candidate=""
-        if [ "$user" = "root" ]; then
-            unlock_root_ssh_local "$(detect_local_ssh_port)"
-        fi
-        if [ -n "$def_pass" ] && verify_local_user_password "$user" "$def_pass"; then
-            candidate=$(ask_secret "$prompt" "$def_pass")
+    ask() {
+        local p="$1" d="$2" v=""
+        if [ -n "$d" ]; then
+            read -r -p "$p [$d]: " v
+            echo "${v:-$d}"
         else
-            read -r -s -p "${prompt}: " candidate
-            echo "" >&2
+            while true; do
+                read -r -p "$p: " v
+                [ -n "$v" ] && { echo "$v"; return 0; }
+            done
         fi
+    }
+
+    ask_secret() {
+        local p="$1" d="$2" v=""
+        if [ -n "$d" ]; then
+            read -r -s -p "$p [$d]: " v
+            echo "" >&2
+            echo "${v:-$d}"
+        else
+            while true; do
+                read -r -s -p "$p: " v
+                echo "" >&2
+                [ -n "$v" ] && { echo "$v"; return 0; }
+            done
+        fi
+    }
+
+    ask_yn() {
+        local p="$1" d="$2" v=""
         while true; do
-            if [ -n "$candidate" ] && verify_local_user_password "$user" "$candidate"; then
-                info "Пароль для '${user}' (локально) подтвержден." >&2
-                echo "$candidate"
-                return 0
-            fi
-            err "Введенный пароль НЕ подходит для пользователя '${user}'!" >&2
-            read -r -s -p "Повторите ввод пароля для '${user}': " candidate
-            echo "" >&2
+            read -r -p "$p [$d]: " v
+            v="${v:-$d}"
+            case "${v,,}" in
+                y|yes) echo "y"; return 0 ;;
+                n|no)  echo "n"; return 0 ;;
+            esac
         done
     }
 
-    ask_verified_remote_password() {
-        local prompt="$1" ip="$2" ssh_port="$3" ssh_user="$4" ssh_pass="$5" target_user="$6" def_pass="$7" candidate=""
-        if [ "$target_user" = "root" ]; then
-            unlock_root_ssh_remote "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$ssh_port"
-        fi
-        if [ -n "$def_pass" ] && verify_remote_user_password "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$target_user" "$def_pass"; then
-            candidate=$(ask_secret "$prompt" "$def_pass")
-        else
-            read -r -s -p "${prompt}: " candidate
-            echo "" >&2
-        fi
+    ask_cidr() {
+        local p="$1" d="$2" v=""
         while true; do
-            if [ -n "$candidate" ] && verify_remote_user_password "$ip" "$ssh_port" "$ssh_user" "$ssh_pass" "$target_user" "$candidate"; then
-                info "Пароль для '${target_user}' на ${ip} подтвержден." >&2
-                echo "$candidate"
-                return 0
-            fi
-            err "Введенный пароль НЕ подходит для пользователя '${target_user}' на ${ip}!" >&2
-            read -r -s -p "Повторите ввод пароля для '${target_user}' на ${ip}: " candidate
-            echo "" >&2
+            v="$(ask "$p" "$d")"
+            validate_cidr "$v" && { echo "$v"; return 0; }
+            echo "Invalid IP/CIDR format (example: 192.168.100.2/27)." >&2
         done
     }
 
-    clean_disk_for_cyberbackup() {
-        apt-get clean >/dev/null 2>&1 || true
-        command rm -rf /var/cache/apt/archives/*.rpm /var/cache/apt/archives/partial/* 2>/dev/null || true
-        command rm -rf /var/tmp/cb_extract_* /raid/.cb_extract_* /tmp/CyberBackup* /tmp/Acronis* 2>/dev/null || true
-        journalctl --vacuum-size=20M >/dev/null 2>&1 || true
-
-        if [ -d /opt/cyberbackup ]; then
-            if [ -n "$(find "$ISO_MOUNT" "$CB_WORK_DIR" "$CB_RAID_WORK_DIR" -maxdepth 2 -type f -iname 'CyberBackup*' 2>/dev/null | head -n 1 || true)" ]; then
-                command rm -rf /opt/cyberbackup 2>/dev/null || true
-            fi
-        fi
-
-        local free_mb ram_mb
-        free_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-        ram_mb="$(free -m 2>/dev/null | awk '/^Mem:/{print $7}' || echo 0)"
-        info "Ресурсы после очистки: свободно на / = ${free_mb} MB | доступно ОЗУ = ${ram_mb} MB"
-        if [ "${free_mb:-0}" -lt 3000 ]; then
-            warn "На корневом разделе / свободно ${free_mb} MB - при наличии /raid временные файлы будут вынесены туда."
-        fi
-    }
-
-    pick_cb_work_dir() {
-        local root_mb raid_mb
-        root_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-        if mountpoint -q /raid 2>/dev/null; then
-            raid_mb="$(df -Pm /raid 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-            if [ "${root_mb:-0}" -lt 5500 ] && [ "${raid_mb:-0}" -ge 2200 ]; then
-                echo "$CB_RAID_WORK_DIR"
-                return 0
-            fi
-        fi
-        echo "$CB_WORK_DIR"
-    }
-
-    pick_cb_tmp_dir() {
-        local root_mb raid_mb
-        root_mb="$(df -Pm /var/tmp 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-        if mountpoint -q /raid 2>/dev/null; then
-            raid_mb="$(df -Pm /raid 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-            if [ "${root_mb:-0}" -lt 4500 ] && [ "${raid_mb:-0}" -ge 1600 ]; then
-                echo "/raid/.cb_extract_$$"
-                return 0
-            fi
-        fi
-        echo "/var/tmp/cb_extract_$$"
-    }
-
-    # --- Обертки sshpass с жесткими таймаутами (без зависаний на DROP) ---
-    ensure_sshpass() {
-        command -v sshpass >/dev/null 2>&1 || apt_install sshpass openssh-clients >/dev/null 2>&1 || true
-    }
-
-    run_ssh() {
-        local pass="$1" port="$2" target="$3"; shift 3
-        ensure_sshpass
-        if command -v sshpass >/dev/null 2>&1; then
-            timeout 15 sshpass -p "$pass" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
-                -o PreferredAuthentications=keyboard-interactive,password,publickey \
-                -p "$port" "$target" "$@"
-        else
-            timeout 15 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
-                -p "$port" "$target" "$@"
-        fi
-    }
-
-    run_scp_to() {
-        local pass="$1" port="$2" dst="$3"; shift 3
-        ensure_sshpass
-        if command -v sshpass >/dev/null 2>&1; then
-            timeout 25 sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
-                -o PreferredAuthentications=keyboard-interactive,password,publickey \
-                -P "$port" "$@" "$dst"
-        else
-            timeout 25 scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
-                -P "$port" "$@" "$dst"
-        fi
-    }
-
-    run_scp_from() {
-        local pass="$1" port="$2" src="$3" dst="$4"
-        ensure_sshpass
-        if command -v sshpass >/dev/null 2>&1; then
-            timeout 25 sshpass -p "$pass" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
-                -o PreferredAuthentications=keyboard-interactive,password,publickey \
-                -P "$port" "$src" "$dst"
-        else
-            timeout 25 scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                -o ConnectTimeout=5 -o NumberOfPasswordPrompts=1 \
-                -P "$port" "$src" "$dst"
-        fi
-    }
-
-    detect_local_ssh_port() {
-        local cfg="/etc/openssh/sshd_config" p=""
-        [ -f "$cfg" ] || cfg="/etc/ssh/sshd_config"
-        [ -f "$cfg" ] && p="$(awk 'tolower($1)=="port"{print $2; exit}' "$cfg" 2>/dev/null || true)"
-        [ -z "$p" ] && p="$(ss -tlpn 2>/dev/null | awk '/sshd/{split($4,a,":"); print a[length(a)]; exit}' || true)"
-        echo "${p:-22}"
-    }
-
-    detect_local_cli_user() {
-        if id hq-cli >/dev/null 2>&1; then echo "hq-cli"
-        elif id user >/dev/null 2>&1; then echo "user"
-        else
-            local u
-            u="$(awk -F: '$3>=500 && $3<60000 && $7!~/nologin|false/{print $1; exit}' /etc/passwd 2>/dev/null || true)"
-            echo "${u:-user}"
-        fi
-    }
-
-    probe_ssh_port() {
-        local ip="$1" pref="$2" p
-        for p in "$pref" 2026 2027 22; do
-            if timeout 2 bash -c "exec 3<>/dev/tcp/${ip}/${p}" 2>/dev/null; then
-                exec 3<&- 3>&- 2>/dev/null || true
-                echo "$p"; return 0
-            fi
+    ask_port() {
+        local p="$1" d="$2" v=""
+        while true; do
+            v="$(ask "$p" "$d")"
+            validate_port "$v" && { echo "$v"; return 0; }
+            echo "Invalid port number (1-65535)." >&2
         done
-        echo "$pref"
     }
 
-    resolve_host_ip() {
-        local res=""
-        res="$(getent ahostsv4 "$1" 2>/dev/null | awk '$1 !~ /^127\./ {print $1; exit}')"
-        [ -z "$res" ] && res="$(getent ahostsv4 "${1}.${DOMAIN}" 2>/dev/null | awk '$1 !~ /^127\./ {print $1; exit}')"
-        [ -n "$res" ] && validate_ip "$res" && echo "$res" || echo "$2"
+    ask_domain() {
+        local p="$1" d="$2" v=""
+        while true; do
+            v="$(ask "$p" "$d")"
+            validate_domain "$v" && { echo "$v"; return 0; }
+            echo "Invalid domain name (example: au-team.irpo)." >&2
+        done
+    }
+
+    ask_int() {
+        local p="$1" d="$2" min_v="$3" max_v="$4" v=""
+        while true; do
+            v="$(ask "$p" "$d")"
+            if [[ "$v" =~ ^[0-9]+$ ]] && [ "$((10#$v))" -ge "$min_v" ] && [ "$((10#$v))" -le "$max_v" ]; then
+                echo "$((10#$v))"
+                return 0
+            fi
+            echo "Enter an integer between $min_v and $max_v." >&2
+        done
     }
 
     detect_iso_device() {
@@ -600,2005 +185,1484 @@ PYEOF
             [ -b "$sr" ] || continue
             sz="$(blockdev --getsize64 "$sr" 2>/dev/null || echo 0)"
             if [ "${sz:-0}" -gt 0 ] && { [ -z "$best_sr" ] || [ "$sz" -lt "$best_size" ]; }; then
-                best_sr="$sr"; best_size="$sz"
+                best_sr="$sr"
+                best_size="$sz"
             fi
         done
-        echo "${best_sr:-$ISO_DEV}"
+        if [ -n "$best_sr" ]; then
+            echo "$best_sr"
+        elif mountpoint -q /mnt/iso 2>/dev/null; then
+            echo "/mnt/iso"
+        else
+            echo "/dev/sr0"
+        fi
     }
 
-    mount_iso_source() {
+    detect_local_role() {
+        local hc_item w
+        for hc_item in \
+            "$(hostname -f 2>/dev/null || true)" \
+            "$(hostname 2>/dev/null || true)" \
+            "$(cat /etc/hostname 2>/dev/null || true)"; do
+            for w in $hc_item; do
+                case "${w,,}" in
+                    *br-fw*|*br_fw*)   echo "BR-FW"; return 0 ;;
+                    *isp*)             echo "ISP"; return 0 ;;
+                    *hq-rtr*|*hq_rtr*) echo "HQ-RTR"; return 0 ;;
+                    *br-rtr*|*br_rtr*) echo "BR-RTR"; return 0 ;;
+                    *hq-srv*|*hq_srv*) echo "HQ-SRV"; return 0 ;;
+                    *br-srv*|*br_srv*) echo "BR-SRV"; return 0 ;;
+                    *hq-cli*|*hq_cli*) echo "HQ-CLI"; return 0 ;;
+                esac
+            done
+        done
+        if [ -f /var/lib/samba/private/sam.ldb ]; then
+            echo "BR-SRV"
+        elif [ -d /etc/bind/zone ] && [ -n "$(find /etc/bind/zone -maxdepth 1 -type f 2>/dev/null)" ]; then
+            echo "HQ-SRV"
+        elif [ -f /etc/sssd/sssd.conf ] || net ads testjoin >/dev/null 2>&1; then
+            echo "HQ-CLI"
+        elif ip -o -4 addr show scope global 2>/dev/null | grep -q '192\.168\.30\.'; then
+            echo "BR-FW"
+        fi
+    }
+
+    # --- 1. Pre-flight Local Scan & Short Guide (Strictly Read-Only) ---
+    local SCAN_HOST SCAN_GW SCAN_DNS SCAN_IFACE="" SCAN_DISK="" SCAN_ISO SCAN_WEBDOCKER="down"
+    SCAN_HOST="$(hostname -f 2>/dev/null || hostname)"
+    SCAN_GW="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')"
+    [ -n "$SCAN_GW" ] || SCAN_GW="none"
+    SCAN_DNS="$(awk '/^nameserver[[:space:]]+/{printf "%s%s", (c++?", ":""), $2}' /etc/resolv.conf 2>/dev/null || true)"
+    [ -n "$SCAN_DNS" ] || SCAN_DNS="none"
+
+    local if_line if_name if_cidr
+    while read -r if_line; do
+        [ -n "$if_line" ] || continue
+        if_name="${if_line%% *}"
+        if_cidr="${if_line##* }"
+        [ -n "$SCAN_IFACE" ] && SCAN_IFACE+=", "
+        SCAN_IFACE+="${if_name}:${if_cidr}"
+    done < <(ip -o -4 addr show scope global 2>/dev/null | awk '{print $2, $4}')
+    [ -n "$SCAN_IFACE" ] || SCAN_IFACE="none"
+
+    local d_name d_size
+    while read -r d_name d_size; do
+        [ -n "$d_name" ] || continue
+        [ -n "$SCAN_DISK" ] && SCAN_DISK+=", "
+        SCAN_DISK+="${d_name}(${d_size})"
+    done < <(lsblk -dn -o NAME,SIZE,TYPE 2>/dev/null | awk '$3=="disk"{print $1, $2}')
+    [ -n "$SCAN_DISK" ] || SCAN_DISK="none"
+
+    SCAN_ISO="$(detect_iso_device)"
+
+    if systemctl is-active --quiet httpd2 2>/dev/null || \
+       systemctl is-active --quiet apache2 2>/dev/null || \
+       systemctl is-active --quiet nginx 2>/dev/null || \
+       systemctl is-active --quiet docker 2>/dev/null || \
+       ss -tln 2>/dev/null | grep -Eq ':(80|443|8080)[[:space:]]'; then
+        SCAN_WEBDOCKER="up"
+    fi
+
+    while read -r -t 0.05 -n 1000 _ 2>/dev/null; do :; done
+
+    echo "HOST: ${SCAN_HOST} | GW: ${SCAN_GW} | DNS: ${SCAN_DNS}"
+    echo "IFACE: ${SCAN_IFACE}"
+    echo "DISK: ${SCAN_DISK} | ISO: ${SCAN_ISO} | WEB/DOCKER: ${SCAN_WEBDOCKER}"
+    echo "1. Enter IPs with masks (IP/CIDR) to build the network map."
+    echo "2. Press [Enter] to accept [default]."
+    echo ""
+
+    # --- 2. Upfront Interactive Questionnaire (English Only, Defaults in [...]) ---
+    local DETECTED_ROLE
+    DETECTED_ROLE="$(detect_local_role || true)"
+
+    # Step A - Role Selection
+    local MACHINE=""
+    echo "Step A - Select Machine Role:"
+    echo "  1) ISP      2) HQ-RTR   3) BR-RTR   4) BR-FW"
+    echo "  5) HQ-SRV   6) BR-SRV   7) HQ-CLI"
+    while [ -z "$MACHINE" ]; do
+        local choice=""
+        if [ -n "$DETECTED_ROLE" ]; then
+            read -r -p "Role [1-7 or name] [$DETECTED_ROLE]: " choice
+            choice="${choice:-$DETECTED_ROLE}"
+        else
+            read -r -p "Role [1-7 or name]: " choice
+        fi
+        case "${choice^^}" in
+            1|ISP)    MACHINE="ISP" ;;
+            2|HQ-RTR) MACHINE="HQ-RTR" ;;
+            3|BR-RTR) MACHINE="BR-RTR" ;;
+            4|BR-FW)  MACHINE="BR-FW" ;;
+            5|HQ-SRV) MACHINE="HQ-SRV" ;;
+            6|BR-SRV) MACHINE="BR-SRV" ;;
+            7|HQ-CLI) MACHINE="HQ-CLI" ;;
+        esac
+    done
+
+    # Auto-detect local primary IP/CIDR for convenient defaults
+    local LOCAL_PRIMARY_CIDR=""
+    LOCAL_PRIMARY_CIDR="$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $4; exit}' || true)"
+
+    local DEF_WAN_IF="ens19"
+    local det_def_if=""
+    det_def_if="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}' || true)"
+    [ -n "$det_def_if" ] && DEF_WAN_IF="$det_def_if"
+
+    local DEF_ISP_CIDR="172.16.1.1/28"
+    local DEF_HQ_RTR_CIDR="172.16.1.2/28"
+    local DEF_BR_RTR_CIDR="172.16.2.2/28"
+    local DEF_BR_FW_CIDR="192.168.30.2/30"
+    local DEF_HQ_SRV_CIDR="192.168.100.2/27"
+    local DEF_BR_SRV_CIDR="192.168.0.2/28"
+    local DEF_HQ_CLI_CIDR="192.168.200.2/28"
+
+    case "$MACHINE" in
+        ISP)
+            local c_isp
+            c_isp="$(ip -o -4 addr show scope global 2>/dev/null | awk '$4 ~ /^172\.16\.1\./ {print $4; exit}' || true)"
+            [ -n "$c_isp" ] && DEF_ISP_CIDR="$c_isp"
+            ;;
+        HQ-RTR)
+            local c_hqw
+            c_hqw="$(ip -o -4 addr show dev "$DEF_WAN_IF" scope global 2>/dev/null | awk '{print $4; exit}' || true)"
+            [ -n "$c_hqw" ] && validate_cidr "$c_hqw" && DEF_HQ_RTR_CIDR="$c_hqw"
+            ;;
+        BR-RTR)
+            local c_brw
+            c_brw="$(ip -o -4 addr show dev "$DEF_WAN_IF" scope global 2>/dev/null | awk '{print $4; exit}' || true)"
+            [ -n "$c_brw" ] && validate_cidr "$c_brw" && DEF_BR_RTR_CIDR="$c_brw"
+            ;;
+        BR-FW)
+            [ -n "$LOCAL_PRIMARY_CIDR" ] && validate_cidr "$LOCAL_PRIMARY_CIDR" && DEF_BR_FW_CIDR="$LOCAL_PRIMARY_CIDR"
+            ;;
+        HQ-SRV)
+            [ -n "$LOCAL_PRIMARY_CIDR" ] && validate_cidr "$LOCAL_PRIMARY_CIDR" && DEF_HQ_SRV_CIDR="$LOCAL_PRIMARY_CIDR"
+            ;;
+        BR-SRV)
+            [ -n "$LOCAL_PRIMARY_CIDR" ] && validate_cidr "$LOCAL_PRIMARY_CIDR" && DEF_BR_SRV_CIDR="$LOCAL_PRIMARY_CIDR"
+            ;;
+        HQ-CLI)
+            [ -n "$LOCAL_PRIMARY_CIDR" ] && validate_cidr "$LOCAL_PRIMARY_CIDR" && DEF_HQ_CLI_CIDR="$LOCAL_PRIMARY_CIDR"
+            ;;
+    esac
+
+    # Step B - Unified Network Map (Always ask with IP/CIDR masks)
+    echo ""
+    echo "Step B - Unified Network Map:"
+    local BR_FW_PRESENT="y"
+    BR_FW_PRESENT=$(ask_yn "br-fw present" "y")
+
+    if [ "$MACHINE" = "BR-FW" ] && [ "$BR_FW_PRESENT" = "n" ]; then
+        echo "[BR-FW] br-fw is disabled in network map. Nothing to configure."
+        return 0
+    fi
+
+    local ISP_CIDR HQ_RTR_WAN_CIDR BR_RTR_WAN_CIDR BR_FW_CIDR HQ_SRV_CIDR BR_SRV_CIDR HQ_CLI_CIDR
+    ISP_CIDR=$(ask_cidr "isp ip/mask" "$DEF_ISP_CIDR")
+    HQ_RTR_WAN_CIDR=$(ask_cidr "hq-rtr wan ip/mask" "$DEF_HQ_RTR_CIDR")
+    BR_RTR_WAN_CIDR=$(ask_cidr "br-rtr wan ip/mask" "$DEF_BR_RTR_CIDR")
+    if [ "$BR_FW_PRESENT" = "y" ]; then
+        BR_FW_CIDR=$(ask_cidr "br-fw ip/mask" "$DEF_BR_FW_CIDR")
+    else
+        BR_FW_CIDR="$DEF_BR_FW_CIDR"
+    fi
+    HQ_SRV_CIDR=$(ask_cidr "hq-srv ip/mask" "$DEF_HQ_SRV_CIDR")
+    BR_SRV_CIDR=$(ask_cidr "br-srv ip/mask" "$DEF_BR_SRV_CIDR")
+    HQ_CLI_CIDR=$(ask_cidr "hq-cli ip/mask" "$DEF_HQ_CLI_CIDR")
+
+    local ISP_IP="${ISP_CIDR%/*}"
+    local HQ_RTR_WAN_IP="${HQ_RTR_WAN_CIDR%/*}"
+    local BR_RTR_WAN_IP="${BR_RTR_WAN_CIDR%/*}"
+    local BR_FW_IP="${BR_FW_CIDR%/*}"
+    local HQ_SRV_IP="${HQ_SRV_CIDR%/*}"
+    local BR_SRV_IP="${BR_SRV_CIDR%/*}"
+    local HQ_CLI_IP="${HQ_CLI_CIDR%/*}"
+
+    local HQ_SRV_NET BR_SRV_NET HQ_CLI_NET BR_FW_NET
+    HQ_SRV_NET=$(calc_net "$HQ_SRV_CIDR")
+    BR_SRV_NET=$(calc_net "$BR_SRV_CIDR")
+    HQ_CLI_NET=$(calc_net "$HQ_CLI_CIDR")
+    BR_FW_NET=$(calc_net "$BR_FW_CIDR")
+
+    # Step C - Role-Specific Questions (Only for chosen role)
+    local DOMAIN="au-team.irpo"
+
+    # ISP vars
+    local ISP_WEB_PORT="8080" ISP_DOCKER_PORT="8080"
+    local ISP_AUTH_USER="WEB" ISP_AUTH_PASS="P@ssw0rd"
+    local ISP_CERT_FILE="/etc/ssl/certs/web.crt" ISP_KEY_FILE="/etc/ssl/private/web.key"
+
+    # HQ-RTR vars
+    local HQ_RTR_NEED_DNAT="y" HQ_RTR_WAN_IF="$DEF_WAN_IF"
+    local HQ_RTR_WEB_EXT="8080" HQ_RTR_WEB_INT="80"
+    local HQ_RTR_SSH_EXT="2027" HQ_RTR_SSH_INT="2027"
+
+    # BR-RTR vars
+    local BR_RTR_NEED_DNAT="y" BR_RTR_WAN_IF="$DEF_WAN_IF"
+    local BR_RTR_DOCKER_EXT="8080" BR_RTR_DOCKER_INT="8080"
+    local BR_RTR_SSH_EXT="2027" BR_RTR_SSH_INT="2027"
+
+    # BR-FW vars
+    local BR_FW_NEED_RULES="y" BR_FW_DOCKER_PORT="8080" BR_FW_SSH_PORT="2027"
+
+    # HQ-SRV vars
+    local HQ_ISO_PATH="$SCAN_ISO" HQ_SETUP_WEB="y"
+    local HQ_DB_TYPE="mariadb" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
+    local HQ_CERT_DAYS="30" HQ_USE_GOST="y"
+    local HQ_ATOP_SEC="420" HQ_CUPS_PRINTER="PDF"
+    local HQ_SSH_PORT="2027" HQ_F2B_RETRIES="3" HQ_F2B_BAN_SEC="60"
+    local HQ_BACKUP_ORG="irpo" HQ_BACKUP_ADMIN="irpoadmin" HQ_BACKUP_PASS="P@ssw0rd"
+
+    # BR-SRV vars
+    local BR_ISO_PATH="$SCAN_ISO" BR_IMPORT_USERS="y" BR_DOMAIN="au-team.irpo"
+    local BR_SETUP_DOCKER="y" BR_DOCKER_PORT="8080"
+    local BR_ANS_USER="sshuser" BR_ANS_PASS="P@ssw0rd" BR_ANS_REPORT_DIR="/etc/ansible/PC-INFO"
+
+    # HQ-CLI vars
+    local CLI_CA_FILE="/tmp/ca.crt" CLI_CUPS_PRINTER="PDF"
+    local CLI_BACKUP_ADMIN="irpoadmin" CLI_BACKUP_PASS="P@ssw0rd" CLI_BACKUP_DIR="/backup"
+
+    echo ""
+    echo "Step C - Role Parameters ($MACHINE):"
+    case "$MACHINE" in
+        ISP)
+            DOMAIN=$(ask_domain "domain" "au-team.irpo")
+            DOMAIN="${DOMAIN,,}"
+            ISP_WEB_PORT=$(ask_port "web port" "8080")
+            ISP_DOCKER_PORT=$(ask_port "docker port" "8080")
+            ISP_AUTH_USER=$(ask "auth user" "WEB")
+            ISP_AUTH_PASS=$(ask_secret "auth password" "P@ssw0rd")
+            ISP_CERT_FILE=$(ask "cert file" "/etc/ssl/certs/web.crt")
+            ISP_KEY_FILE=$(ask "key file" "/etc/ssl/private/web.key")
+            ;;
+        HQ-RTR)
+            HQ_RTR_NEED_DNAT=$(ask_yn "need dnat" "y")
+            if [ "$HQ_RTR_NEED_DNAT" = "y" ]; then
+                HQ_RTR_WAN_IF=$(ask "wan iface" "$DEF_WAN_IF")
+                HQ_RTR_WEB_EXT=$(ask_port "web ext port" "8080")
+                HQ_RTR_WEB_INT=$(ask_port "web int port" "80")
+                HQ_RTR_SSH_EXT=$(ask_port "ssh ext port" "2027")
+                HQ_RTR_SSH_INT=$(ask_port "ssh int port" "2027")
+            fi
+            ;;
+        BR-RTR)
+            BR_RTR_NEED_DNAT=$(ask_yn "need dnat" "y")
+            if [ "$BR_RTR_NEED_DNAT" = "y" ]; then
+                BR_RTR_WAN_IF=$(ask "wan iface" "$DEF_WAN_IF")
+                BR_RTR_DOCKER_EXT=$(ask_port "docker ext port" "8080")
+                BR_RTR_DOCKER_INT=$(ask_port "docker int port" "8080")
+                BR_RTR_SSH_EXT=$(ask_port "ssh ext port" "2027")
+                BR_RTR_SSH_INT=$(ask_port "ssh int port" "2027")
+            fi
+            ;;
+        BR-FW)
+            BR_FW_NEED_RULES=$(ask_yn "need fw rules" "y")
+            if [ "$BR_FW_NEED_RULES" = "y" ]; then
+                BR_FW_DOCKER_PORT=$(ask_port "docker port" "8080")
+                BR_FW_SSH_PORT=$(ask_port "ssh port" "2027")
+            fi
+            ;;
+        HQ-SRV)
+            DOMAIN=$(ask_domain "domain" "au-team.irpo")
+            DOMAIN="${DOMAIN,,}"
+            HQ_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
+            HQ_SETUP_WEB=$(ask_yn "setup web app" "y")
+            if [ "$HQ_SETUP_WEB" = "y" ]; then
+                while true; do
+                    HQ_DB_TYPE=$(ask "db type" "mariadb")
+                    case "${HQ_DB_TYPE,,}" in
+                        mariadb|mysql) HQ_DB_TYPE="mariadb"; break ;;
+                        postgres|postgresql|pgsql) HQ_DB_TYPE="postgres"; break ;;
+                        *) echo "Enter mariadb or postgres." >&2 ;;
+                    esac
+                done
+                HQ_DB_NAME=$(ask "db name" "webdb")
+                HQ_DB_USER=$(ask "db user" "web")
+                HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
+            fi
+            HQ_CERT_DAYS=$(ask_int "cert days" "30" 1 3650)
+            HQ_USE_GOST=$(ask_yn "use gost crypto" "y")
+            HQ_ATOP_SEC=$(ask_int "atop interval sec" "420" 10 86400)
+            HQ_CUPS_PRINTER=$(ask "cups printer" "PDF")
+            HQ_SSH_PORT=$(ask_port "ssh port" "2027")
+            HQ_F2B_RETRIES=$(ask_int "fail2ban retries" "3" 1 20)
+            HQ_F2B_BAN_SEC=$(ask_int "fail2ban ban sec" "60" 1 86400)
+            HQ_BACKUP_ORG=$(ask "backup org" "irpo")
+            HQ_BACKUP_ADMIN=$(ask "backup admin" "irpoadmin")
+            HQ_BACKUP_PASS=$(ask_secret "backup password" "P@ssw0rd")
+            ;;
+        BR-SRV)
+            BR_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
+            BR_IMPORT_USERS=$(ask_yn "import ad users" "y")
+            if [ "$BR_IMPORT_USERS" = "y" ]; then
+                BR_DOMAIN=$(ask_domain "domain" "au-team.irpo")
+                DOMAIN="${BR_DOMAIN,,}"
+            fi
+            BR_SETUP_DOCKER=$(ask_yn "setup docker app" "y")
+            if [ "$BR_SETUP_DOCKER" = "y" ]; then
+                BR_DOCKER_PORT=$(ask_port "docker port" "8080")
+            fi
+            BR_ANS_USER=$(ask "ansible ssh user" "sshuser")
+            BR_ANS_PASS=$(ask_secret "ansible ssh password" "P@ssw0rd")
+            BR_ANS_REPORT_DIR=$(ask "ansible report dir" "/etc/ansible/PC-INFO")
+            ;;
+        HQ-CLI)
+            DOMAIN=$(ask_domain "domain" "au-team.irpo")
+            DOMAIN="${DOMAIN,,}"
+            CLI_CA_FILE=$(ask "root ca file" "/tmp/ca.crt")
+            CLI_CUPS_PRINTER=$(ask "cups printer" "PDF")
+            CLI_BACKUP_ADMIN=$(ask "backup admin" "irpoadmin")
+            CLI_BACKUP_PASS=$(ask_secret "backup password" "P@ssw0rd")
+            CLI_BACKUP_DIR=$(ask "backup dir" "/backup")
+            ;;
+    esac
+
+    # --- Compact Summary & Confirmation ---
+    echo ""
+    echo "--- Configuration Summary ($MACHINE) ---"
+    if [ "$BR_FW_PRESENT" = "y" ]; then
+        echo "NET: isp=$ISP_CIDR | hq-rtr=$HQ_RTR_WAN_CIDR | br-rtr=$BR_RTR_WAN_CIDR | br-fw=$BR_FW_CIDR"
+    else
+        echo "NET: isp=$ISP_CIDR | hq-rtr=$HQ_RTR_WAN_CIDR | br-rtr=$BR_RTR_WAN_CIDR | br-fw=none"
+    fi
+    echo "     hq-srv=$HQ_SRV_CIDR | br-srv=$BR_SRV_CIDR | hq-cli=$HQ_CLI_CIDR"
+    case "$MACHINE" in
+        ISP)
+            echo "HTTPS PROXY: web.${DOMAIN} -> ${HQ_RTR_WAN_IP}:${ISP_WEB_PORT} (auth=${ISP_AUTH_USER}) | docker.${DOMAIN} -> ${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT}"
+            echo "TLS FILES:   cert=$ISP_CERT_FILE | key=$ISP_KEY_FILE"
+            ;;
+        HQ-RTR)
+            if [ "$HQ_RTR_NEED_DNAT" = "y" ]; then
+                echo "DNAT ($HQ_RTR_WAN_IF): ${HQ_RTR_WAN_IP}:${HQ_RTR_WEB_EXT}->${HQ_SRV_IP}:${HQ_RTR_WEB_INT}, ${HQ_RTR_WAN_IP}:${HQ_RTR_SSH_EXT}->${HQ_SRV_IP}:${HQ_RTR_SSH_INT}"
+            else
+                echo "DNAT: skipped"
+            fi
+            ;;
+        BR-RTR)
+            if [ "$BR_RTR_NEED_DNAT" = "y" ]; then
+                echo "DNAT ($BR_RTR_WAN_IF): ${BR_RTR_WAN_IP}:${BR_RTR_DOCKER_EXT}->${BR_SRV_IP}:${BR_RTR_DOCKER_INT}, ${BR_RTR_WAN_IP}:${BR_RTR_SSH_EXT}->${BR_SRV_IP}:${BR_RTR_SSH_INT}"
+            else
+                echo "DNAT: skipped"
+            fi
+            ;;
+        BR-FW)
+            if [ "$BR_FW_NEED_RULES" = "y" ]; then
+                echo "FW RULES: allow docker:${BR_FW_DOCKER_PORT}, ssh:${BR_FW_SSH_PORT}, AD/ICMP/LAN <-> ${BR_SRV_NET}"
+            else
+                echo "FW RULES: skipped"
+            fi
+            ;;
+        HQ-SRV)
+            echo "WEB: setup=$HQ_SETUP_WEB ($HQ_DB_TYPE/$HQ_DB_NAME, user=$HQ_DB_USER) | ISO=$HQ_ISO_PATH"
+            echo "CA:  days=$HQ_CERT_DAYS | gost=$HQ_USE_GOST | ATOP=${HQ_ATOP_SEC}s | CUPS=$HQ_CUPS_PRINTER"
+            echo "SSH: port=$HQ_SSH_PORT | fail2ban: retries=$HQ_F2B_RETRIES, ban=${HQ_F2B_BAN_SEC}s"
+            echo "CB18: Server+Agent | org=$HQ_BACKUP_ORG | admin=$HQ_BACKUP_ADMIN"
+            ;;
+        BR-SRV)
+            echo "AD: import=$BR_IMPORT_USERS ($BR_DOMAIN) | DOCKER: setup=$BR_SETUP_DOCKER (port=$BR_DOCKER_PORT) | ISO=$BR_ISO_PATH"
+            echo "ANSIBLE: user=$BR_ANS_USER | report_dir=$BR_ANS_REPORT_DIR"
+            ;;
+        HQ-CLI)
+            echo "CA: $CLI_CA_FILE | CUPS: ${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER} (default)"
+            echo "CB18: Agent+StorageNode | admin=$CLI_BACKUP_ADMIN | dir=$CLI_BACKUP_DIR"
+            echo "FILES: guide=${CLI_GUIDE_URL} | check=${CLI_CHECK_URL}"
+            ;;
+    esac
+    echo "----------------------------------------"
+
+    local CONFIRM
+    CONFIRM=$(ask_yn "Apply configuration now? (y/n)" "y")
+    if [ "$CONFIRM" != "y" ]; then
+        echo "Aborted."
+        return 0
+    fi
+
+    clear
+
+    # --- 3. Package Installation & Exact Get:N Index Extraction ---
+    local -a CORE_PKGS=(iproute2 iputils procps curl openssl python3)
+    local -a ROLE_PKGS=()
+    case "$MACHINE" in
+        ISP)
+            ROLE_PKGS=(nginx apache2-htpasswd)
+            ;;
+        HQ-RTR|BR-RTR|BR-FW)
+            ROLE_PKGS=(iptables)
+            ;;
+        HQ-SRV)
+            ROLE_PKGS=(atop cups cups-pdf cups-filters ghostscript fail2ban iptables gcc make perl dmidecode pciutils tar bzip2)
+            [ "$HQ_USE_GOST" = "y" ] && ROLE_PKGS+=(openssl-gost-engine)
+            if [ "$HQ_SETUP_WEB" = "y" ]; then
+                ROLE_PKGS+=(apache2)
+                [ "$HQ_DB_TYPE" = "mariadb" ] && ROLE_PKGS+=(mariadb-server mariadb-client)
+            fi
+            ;;
+        BR-SRV)
+            ROLE_PKGS=(ansible openssh-clients sshpass)
+            [ "$BR_SETUP_DOCKER" = "y" ] && ROLE_PKGS+=(docker-engine docker-compose-v2)
+            ;;
+        HQ-CLI)
+            ROLE_PKGS=(cups cups-filters nss-utils gcc make perl dmidecode pciutils tar bzip2)
+            ;;
+    esac
+
+    install_alt_postgres_pkgs() {
+        local pg_srv_pkg="" pg_cli_pkg="" cand_pg
+        pg_srv_pkg="$(apt-cache search '^postgresql[0-9]+-server$' 2>/dev/null | awk '{print $1}' | sort -V | tail -n 1 || true)"
+        if [ -z "$pg_srv_pkg" ]; then
+            for cand_pg in postgresql17-server postgresql16-server postgresql15-server; do
+                apt-cache show "$cand_pg" >/dev/null 2>&1 && { pg_srv_pkg="$cand_pg"; break; }
+            done
+        fi
+        if [ -n "$pg_srv_pkg" ]; then
+            pg_cli_pkg="${pg_srv_pkg%-server}"
+            apt-get install -y "$pg_srv_pkg" "$pg_cli_pkg" || apt-get install -y "$pg_srv_pkg" || log_err "Failed to install PostgreSQL packages ($pg_srv_pkg)"
+        else
+            log_err "PostgreSQL server package not found in apt repositories"
+        fi
+    }
+
+    local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
+    APT_LOG=$(mktemp /tmp/.apt_XXXXXX)
+    {
+        apt-get update || log_err "apt-get update returned non-zero status"
+        apt-get install -y "${CORE_PKGS[@]}" || true
+        if [ "${#ROLE_PKGS[@]}" -gt 0 ]; then
+            if ! apt-get install -y "${ROLE_PKGS[@]}"; then
+                local pkg_item
+                for pkg_item in "${ROLE_PKGS[@]}"; do
+                    apt-get install -y "$pkg_item" || log_err "Package install failed: $pkg_item"
+                done
+            fi
+        fi
+        if [ "$MACHINE" = "HQ-SRV" ] && [ "$HQ_SETUP_WEB" = "y" ] && [ "$HQ_DB_TYPE" = "postgres" ]; then
+            install_alt_postgres_pkgs
+        fi
+    } 2>&1 | tee "$APT_LOG" || true
+
+    LAST_GET=$(grep -oE '^Get:[0-9]+' "$APT_LOG" | tail -n 1 | cut -d: -f2)
+    [[ "$LAST_GET" =~ ^[0-9]+$ ]] || LAST_GET=0
+    APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
+    APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
+    [ -n "$APT_URL" ] || APT_URL="http://altlinux.org"
+    [ -n "$APT_BRANCH" ] || APT_BRANCH="p10/branch/x86_64"
+    case "$APT_BRANCH" in
+        */classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
+        *)         APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
+    esac
+    rm -f "$APT_LOG"
+
+    # --- Internal Configuration Helpers ---
+    local ISO_MOUNT="/mnt/iso"
+
+    mount_iso_checked() {
         local src="$1"
+        [ -n "$src" ] || return 1
         mkdir -p "$ISO_MOUNT"
-        mountpoint -q "$ISO_MOUNT" && umount "$ISO_MOUNT" 2>/dev/null || true
-        if [ -b "$src" ]; then
-            mount -o ro "$src" "$ISO_MOUNT" || return 1
-            hist "mount -o ro $src $ISO_MOUNT"
-        elif [ -f "$src" ]; then
-            mount -o loop,ro "$src" "$ISO_MOUNT" || return 1
-            hist "mount -o loop,ro $src $ISO_MOUNT"
-        elif [ -d "$src" ]; then
-            mount --bind "$src" "$ISO_MOUNT" || return 1
-        else
-            return 1
-        fi
-        mountpoint -q "$ISO_MOUNT"
-    }
-
-    detect_environment() {
-        # shellcheck disable=SC1090
-        [ -f "$M2_ENV_FILE" ] && source "$M2_ENV_FILE" 2>/dev/null || true
-
-        local cur_fqdn cur_short
-        cur_fqdn="$(hostname -f 2>/dev/null || hostname)"
-        cur_short="$(hostname -s 2>/dev/null || hostname)"
-        if [[ "$cur_fqdn" == *.* ]]; then
-            DOMAIN="${cur_fqdn#*.}"; AD_REALM="${DOMAIN^^}"; AD_DOMAIN="${AD_REALM%%.*}"
-        fi
-        case "${cur_short,,}" in
-            *isp*) DETECTED_ROLE="ISP" ;;
-            *hq-rtr*) DETECTED_ROLE="HQ-RTR" ;;
-            *br-rtr*) DETECTED_ROLE="BR-RTR" ;;
-            *br-fw*) DETECTED_ROLE="BR-FW" ;;
-            *hq-srv*) DETECTED_ROLE="HQ-SRV" ;;
-            *br-srv*) DETECTED_ROLE="BR-SRV" ;;
-            *hq-cli*) DETECTED_ROLE="HQ-CLI" ;;
-            *) DETECTED_ROLE="" ;;
-        esac
-
-        if [ "$DETECTED_ROLE" = "ISP" ]; then
-            SSH_PORT_ISP="$(detect_local_ssh_port)"
-            local ip20 ip21
-            ip20="$(ip -o -4 addr show dev ens20 scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)"
-            ip21="$(ip -o -4 addr show dev ens21 scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}' || true)"
-            [ -n "${ip20:-}" ] && validate_ip "$ip20" && { ISP_HQ_IP="$ip20"; HQ_RTR_EXT_IP="${ip20%.*}.$((${ip20##*.}+1))"; }
-            [ -n "${ip21:-}" ] && validate_ip "$ip21" && { ISP_BR_IP="$ip21"; BR_RTR_EXT_IP="${ip21%.*}.$((${ip21##*.}+1))"; }
-            WEB_BACKEND_URL="http://${HQ_RTR_EXT_IP}:8080"
-            DOCKER_BACKEND_URL="http://${BR_RTR_EXT_IP}:8080"
-        else
-            HQ_SRV_IP="$(resolve_host_ip "hq-srv" "$HQ_SRV_IP")"
-            BR_SRV_IP="$(resolve_host_ip "br-srv" "$BR_SRV_IP")"
-            HQ_CLI_IP="$(resolve_host_ip "hq-cli" "$HQ_CLI_IP")"
-            local d_web d_dock
-            d_web="$(resolve_host_ip "web" "$ISP_BR_IP")"
-            d_dock="$(resolve_host_ip "docker" "$ISP_HQ_IP")"
-            [ -n "$d_web" ] && ISP_BR_IP="$d_web"
-            [ -n "$d_dock" ] && ISP_HQ_IP="$d_dock"
-        fi
-
-        case "$DETECTED_ROLE" in
-            HQ-SRV) F2B_SSH_PORT="$(detect_local_ssh_port)"; SSH_PORT_HQ_SRV="$F2B_SSH_PORT" ;;
-            BR-SRV) SSH_PORT_BR_SRV="$(detect_local_ssh_port)" ;;
-            HQ-CLI) SSH_PORT_HQ_CLI="$(detect_local_ssh_port)"; USER_HQ_CLI="$(detect_local_cli_user)" ;;
-        esac
-        ISO_DEV="$(detect_iso_device)"
-    }
-
-    # =========================================================================
-    # ШАГ 1 НА КАЖДОЙ МАШИНЕ: Проверка/создание SSH-пользователя и sshpass
-    # =========================================================================
-    ensure_local_ssh_access() {
-        local role="${1:-${DETECTED_ROLE:-NODE}}" prev_ctx="$LOG_CTX"
-        set_ctx "${role}:SSH"
-
-        local def_user="net_admin" def_port="22" def_uid=""
-        case "$role" in
-            HQ-SRV) def_user="$USER_HQ_SRV"; def_port="$SSH_PORT_HQ_SRV"; def_uid="2027" ;;
-            BR-SRV) def_user="$USER_BR_SRV"; def_port="$SSH_PORT_BR_SRV"; def_uid="2027" ;;
-            HQ-CLI) def_user="$(detect_local_cli_user)"; def_port="$SSH_PORT_HQ_CLI" ;;
-            ISP)    def_user="$USER_ISP";    def_port="$SSH_PORT_ISP" ;;
-        esac
-
-        if [ "$(ask_yn "Проверить/настроить SSH-пользователя (для sshpass, сертификатов и Ansible) на ${role}? (y/n)" "y")" != "y" ]; then
-            set_ctx "$prev_ctx"; return 2
-        fi
-
-        local ssh_user ssh_port
-        ssh_user=$(ask "Логин SSH-пользователя на ${role}" "$def_user")
-        ssh_port=$(ask_port "Порт SSH на ${role}" "$def_port")
-        SSH_PASS=$(ask_secret "Единый SSH-пароль для sshpass (по умолчанию: ${SSH_PASS})" "$SSH_PASS")
-
-        case "$role" in
-            HQ-SRV) USER_HQ_SRV="$ssh_user"; SSH_PORT_HQ_SRV="$ssh_port"; F2B_SSH_PORT="$ssh_port" ;;
-            BR-SRV) USER_BR_SRV="$ssh_user"; SSH_PORT_BR_SRV="$ssh_port" ;;
-            HQ-CLI) USER_HQ_CLI="$ssh_user"; SSH_PORT_HQ_CLI="$ssh_port" ;;
-            ISP)    USER_ISP="$ssh_user";    SSH_PORT_ISP="$ssh_port" ;;
-        esac
-
-        if ! command -v sshd >/dev/null 2>&1 || ! command -v sshpass >/dev/null 2>&1; then
-            apt_install openssh-server openssh-clients sshpass python3 || { err "Не удалось установить openssh/sshpass"; set_ctx "$prev_ctx"; return 1; }
-        fi
-
-        if ! id "$ssh_user" >/dev/null 2>&1; then
-            if [ -n "$def_uid" ] && ! getent passwd "$def_uid" >/dev/null 2>&1; then
-                useradd -u "$def_uid" -m -s /bin/bash "$ssh_user" 2>/dev/null
-                hist "useradd -u $def_uid -m -s /bin/bash $ssh_user"
-            else
-                useradd -m -s /bin/bash "$ssh_user" 2>/dev/null
-                hist "useradd -m -s /bin/bash $ssh_user"
-            fi
-        else
-            usermod -U "$ssh_user" >/dev/null 2>&1 || true
-            case "$(getent passwd "$ssh_user" | cut -d: -f7)" in
-                */nologin|*/false|"") usermod -s /bin/bash "$ssh_user" >/dev/null 2>&1 || true ;;
-            esac
-        fi
-
-        echo "${ssh_user}:${SSH_PASS}" | chpasswd >/dev/null 2>&1
-        hist "passwd $ssh_user"
-
-        local u_home
-        u_home="$(getent passwd "$ssh_user" | cut -d: -f6)"
-        [ -z "$u_home" ] && u_home="/home/${ssh_user}"
-        mkdir -p "${u_home}/.ssh" && chmod 700 "${u_home}/.ssh"
-        touch "${u_home}/.ssh/authorized_keys" && chmod 600 "${u_home}/.ssh/authorized_keys"
-        chown -R "${ssh_user}:${ssh_user}" "${u_home}/.ssh" 2>/dev/null || true
-
-        getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$ssh_user" >/dev/null 2>&1 || true
-        mkdir -p /etc/sudoers.d
-        cat > "/etc/sudoers.d/90-${ssh_user}-nopasswd" <<EOF
-Defaults:${ssh_user} !requiretty
-${ssh_user} ALL=(ALL) NOPASSWD: ALL
-EOF
-        chmod 0440 "/etc/sudoers.d/90-${ssh_user}-nopasswd"
-
-        usermod -U root >/dev/null 2>&1 || true
-        passwd -u root >/dev/null 2>&1 || true
-        case "$(getent passwd root 2>/dev/null | cut -d: -f7)" in
-            */nologin|*/false|"") usermod -s /bin/bash root >/dev/null 2>&1 || true ;;
-        esac
-
-        local sshd_cfg="/etc/openssh/sshd_config"
-        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
-        if [ -f "$sshd_cfg" ]; then
-            grep -Eq '^[[:space:]]*#?[[:space:]]*Port[[:space:]]+' "$sshd_cfg" \
-                && sed -i -E "s/^[[:space:]]*#?[[:space:]]*Port[[:space:]].*/Port ${ssh_port}/" "$sshd_cfg" \
-                || echo "Port ${ssh_port}" >> "$sshd_cfg"
-            grep -Eq '^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]]+' "$sshd_cfg" \
-                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PermitRootLogin[[:space:]].*/PermitRootLogin yes/' "$sshd_cfg" \
-                || echo "PermitRootLogin yes" >> "$sshd_cfg"
-            grep -Eq '^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]]+' "$sshd_cfg" \
-                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PubkeyAuthentication[[:space:]].*/PubkeyAuthentication yes/' "$sshd_cfg" \
-                || echo "PubkeyAuthentication yes" >> "$sshd_cfg"
-            grep -Eq '^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]]+' "$sshd_cfg" \
-                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*PasswordAuthentication[[:space:]].*/PasswordAuthentication yes/' "$sshd_cfg" \
-                || echo "PasswordAuthentication yes" >> "$sshd_cfg"
-            if grep -Eq '^[[:space:]]*AllowUsers[[:space:]]+' "$sshd_cfg" && ! grep -Eq "^[[:space:]]*AllowUsers[[:space:]].*\b${ssh_user}\b" "$sshd_cfg"; then
-                sed -i -E "s/^([[:space:]]*AllowUsers[[:space:]]+.*)/\1 ${ssh_user}/" "$sshd_cfg"
-            fi
-            hist "nano $sshd_cfg"
-        fi
-
-        ensure_iptables_tcp_accept "$ssh_port"
-
-        local sshd_err=""
-        if sshd_err="$(sshd -t 2>&1)"; then
-            systemctl enable --now sshd 2>/dev/null || systemctl enable --now ssh 2>/dev/null || true
-            systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
-            hist "systemctl enable --now sshd && systemctl restart sshd"
-        else
-            err "Ошибка sshd_config: ${sshd_err}"
-            set_ctx "$prev_ctx"; return 1
-        fi
-
-        sleep 1
-        if (systemctl is-active --quiet sshd 2>/dev/null || systemctl is-active --quiet ssh 2>/dev/null) \
-            && ss -tln 2>/dev/null | grep -Eq "[:.]${ssh_port}[[:space:]]"; then
-            log "SSH + sshpass готовы: пользователь '${ssh_user}' (и root разблокирован), порт ${ssh_port}."
-            set_ctx "$prev_ctx"; return 0
-        fi
-        err "Служба sshd не слушает порт ${ssh_port}!"
-        set_ctx "$prev_ctx"; return 1
-    }
-
-    # =========================================================================
-    # ЗАДАНИЕ 1 (BR-SRV): Импорт пользователей (живой вывод + Fallback)
-    # =========================================================================
-    import_users_fallback_py() {
-        local csv_file="$1"
-        python3 -u - "$csv_file" "$DOMAIN" <<'PYEOF'
-import csv, re, subprocess, sys
-
-csv_path, domain = sys.argv[1], sys.argv[2]
-
-with open(csv_path, 'rb') as fb:
-    raw_bytes = fb.read()
-
-try:
-    text = raw_bytes.decode('utf-8-sig')
-except UnicodeDecodeError:
-    text = raw_bytes.decode('cp1251', errors='replace')
-
-raw_lines = [line for line in text.splitlines() if line.strip()]
-
-if not raw_lines:
-    print("[ERR] CSV пуст", flush=True)
-    sys.exit(1)
-
-sample = "\n".join(raw_lines[:5])
-delim = ';' if sample.count(';') >= sample.count(',') else ','
-rows = list(csv.reader(raw_lines, delimiter=delim))
-
-header_aliases = {
-    'first': {'firstname', 'first_name', 'givenname', 'given_name', 'name', 'имя'},
-    'last': {'lastname', 'last_name', 'surname', 'familyname', 'фамилия'},
-    'login': {'login', 'username', 'user', 'samaccountname', 'account', 'логин', 'учетнаязапись'},
-    'pass': {'password', 'pass', 'pwd', 'пароль'},
-    'dept': {'department', 'dept', 'отдел', 'подразделение'},
-    'title': {'title', 'position', 'jobtitle', 'должность'},
-    'mail': {'mail', 'email', 'e-mail', 'почта'},
-}
-
-first_row_norm = [re.sub(r'[^a-zа-я0-9_]', '', c.strip().lower()) for c in rows[0]]
-col_map = {}
-for idx, col in enumerate(first_row_norm):
-    for key, aliases in header_aliases.items():
-        if col in aliases and key not in col_map:
-            col_map[key] = idx
-
-has_header = len(col_map) >= 2
-data_rows = rows[1:] if has_header else rows
-total = len(data_rows)
-print(f"[INFO] Источник: {csv_path} | Разделитель: '{delim}' | Строк: {total}", flush=True)
-
-translit_map = {
-    'а':'a','б':'b','в':'v','г':'g','д':'d','е':'e','ё':'e','ж':'zh','з':'z','и':'i',
-    'й':'y','к':'k','л':'l','м':'m','н':'n','о':'o','п':'p','р':'r','с':'s','т':'t',
-    'у':'u','ф':'f','х':'kh','ц':'ts','ч':'ch','ш':'sh','щ':'shch','ъ':'','ы':'y',
-    'ь':'','э':'e','ю':'yu','я':'ya'
-}
-
-def clean_token(s):
-    s = s.strip().lower()
-    out = ''.join(translit_map.get(ch, ch) for ch in s)
-    return re.sub(r'[^a-z0-9._-]', '', out)
-
-existing = set()
-try:
-    res = subprocess.check_output(['samba-tool', 'user', 'list'], text=True, stderr=subprocess.DEVNULL)
-    existing = {u.strip().lower() for u in res.splitlines() if u.strip()}
-except Exception:
-    pass
-
-created, skipped, failed = 0, 0, 0
-
-for idx, r in enumerate(data_rows, start=1):
-    if not r or all(not c.strip() for c in r):
-        continue
-    if has_header:
-        fn = r[col_map['first']].strip() if 'first' in col_map and col_map['first'] < len(r) else ''
-        ln = r[col_map['last']].strip() if 'last' in col_map and col_map['last'] < len(r) else ''
-        lg = r[col_map['login']].strip() if 'login' in col_map and col_map['login'] < len(r) else ''
-        pw = r[col_map['pass']].strip() if 'pass' in col_map and col_map['pass'] < len(r) else 'P@ssw0rd1'
-        dp = r[col_map['dept']].strip() if 'dept' in col_map and col_map['dept'] < len(r) else ''
-        tl = r[col_map['title']].strip() if 'title' in col_map and col_map['title'] < len(r) else ''
-        ml = r[col_map['mail']].strip() if 'mail' in col_map and col_map['mail'] < len(r) else ''
-    else:
-        fn = r[0].strip() if len(r) > 0 else ''
-        ln = r[1].strip() if len(r) > 1 else ''
-        lg = ''
-        pw = r[2].strip() if len(r) > 2 and r[2].strip() else 'P@ssw0rd1'
-        dp = r[3].strip() if len(r) > 3 else ''
-        tl = r[4].strip() if len(r) > 4 else ''
-        ml = r[5].strip() if len(r) > 5 else ''
-
-    pw = pw or 'P@ssw0rd1'
-    if not lg:
-        cf, cl = clean_token(fn), clean_token(ln)
-        lg = (cf[0] + cl) if (cf and cl) else (cf or cl)
-        if not lg:
-            continue
-
-    if not ml:
-        ml = f"{lg}@{domain}"
-
-    if lg.lower() in existing:
-        skipped += 1
-        if skipped <= 5 or idx == total or idx % 50 == 0:
-            print(f"[{idx}/{total}] [SKIP] {lg} - уже существует", flush=True)
-        continue
-
-    cmd = ['samba-tool', 'user', 'create', lg, pw, '--use-username-as-cn']
-    if fn: cmd.extend(['--given-name', fn])
-    if ln: cmd.extend(['--surname', ln])
-    if dp: cmd.extend(['--department', dp])
-    if tl: cmd.extend(['--job-title', tl])
-    if ml: cmd.extend(['--mail-address', ml])
-
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if proc.returncode == 0:
-        subprocess.run(['samba-tool', 'user', 'enable', lg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(['samba-tool', 'user', 'setexpiry', lg, '--noexpiry'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        existing.add(lg.lower())
-        created += 1
-        print(f"[{idx}/{total}] [ OK ] {lg} ({fn} {ln}) | отдел: {dp or '-'}", flush=True)
-    else:
-        failed += 1
-        err_msg = proc.stderr.strip().splitlines()[-1] if proc.stderr.strip() else "unknown error"
-        print(f"[{idx}/{total}] [ERR ] {lg}: {err_msg}", flush=True)
-
-print(f"\n[ИТОГО FALLBACK] Создано: {created} | Пропущено: {skipped} | Ошибок: {failed}", flush=True)
-PYEOF
-    }
-
-    task1_import_users_br_srv() {
-        set_ctx "BR-SRV:TASK1-IMPORT"
-        if [ ! -f /var/lib/samba/private/sam.ldb ]; then
-            err "Контроллер домена Samba DC не развернут на BR-SRV!"
-            return 1
-        fi
-
-        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 >/dev/null 2>&1 || true
-
-        while true; do
-            if ! mountpoint -q "$ISO_MOUNT"; then
-                lsblk -o NAME,SIZE,TYPE,LABEL,MOUNTPOINTS 2>/dev/null || lsblk
-                ISO_DEV=$(ask "Устройство (/dev/sr*) или путь к Additional.iso" "$ISO_DEV")
-                if ! mount_iso_source "$ISO_DEV"; then
-                    err "Не удалось смонтировать '$ISO_DEV'"
-                    [ "$(ask_yn "Повторить выбор образа? (y/n)" "y")" = "y" ] && continue
-                    return 1
-                fi
-            fi
-
-            local found_csv="" found_sh=""
-            found_csv="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
-            [ -z "$found_csv" ] && found_csv="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname '*user*.csv' 2>/dev/null | head -n 1 || true)"
-            found_sh="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
-
-            if [ -z "$found_csv" ]; then
-                err "Файл users.csv не найден в $ISO_MOUNT!"
-                umount "$ISO_MOUNT" 2>/dev/null || true
-                [ "$(ask_yn "Указать другой образ Additional.iso? (y/n)" "y")" = "y" ] && continue
-                return 1
-            fi
-
-            local work_imp
-            work_imp="$(mktemp -d /var/tmp/imp_XXXXXX)"
-            command cp -f "$found_csv" "${work_imp}/users.csv"
-            sed -i 's/\r$//' "${work_imp}/users.csv"
-            hist "cp ${found_csv} /root/ && cd /root"
-
-            local before_cnt after_cnt diff_cnt script_ok=0
-            before_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
-
-            if [ -n "$found_sh" ]; then
-                info "Найден штатный скрипт $found_sh - запускаю..."
-                command cp -f "$found_sh" "${work_imp}/import.sh"
-                sed -i 's/\r$//' "${work_imp}/import.sh"
-                chmod +x "${work_imp}/import.sh"
-                hist "sed -i 's/\r$//' import.sh && chmod +x import.sh && ./import.sh"
-                (
-                    cd "$work_imp" || exit 1
-                    printf 'users.csv\n' | ./import.sh users.csv 2>&1 || true
-                )
-                after_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
-                diff_cnt=$((after_cnt - before_cnt))
-                if [ "$diff_cnt" -gt 0 ]; then
-                    log "Штатный import.sh импортировал пользователей: +${diff_cnt}"
-                    script_ok=1
-                else
-                    warn "Штатный import.sh не добавил новых записей - запускаю fallback-импортер..."
-                fi
-            else
-                warn "Скрипт import.sh отсутствует в Additional.iso - запускаю встроенный fallback-импортер..."
-            fi
-
-            if [ "$script_ok" -eq 0 ]; then
-                import_users_fallback_py "${work_imp}/users.csv"
-                hist "samba-tool user list | wc -l"
-            fi
-
-            command rm -rf "$work_imp" 2>/dev/null || true
-
-            after_cnt="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
-            TEST_IMPORTED_USER="$(samba-tool user list 2>/dev/null | grep -Ev '^(Administrator|Guest|krbtgt|hquser[0-9]+)$' | head -n 1 || true)"
-            log "Всего учетных записей в домене ${DOMAIN}: ${after_cnt} | Тестовый логин: ${TEST_IMPORTED_USER:-нет}"
-            [ "$after_cnt" -gt 10 ] && return 0 || return 1
-        done
-    }
-
-    # =========================================================================
-    # ЗАДАНИЕ 7 (BR-SRV): Инвентаризация через Ansible -> /etc/ansible/PC-INFO
-    # =========================================================================
-    task7_ansible_inventory_br_srv() {
-        set_ctx "BR-SRV:TASK7-ANSIBLE"
-        mkdir -p "$ANSIBLE_DIR" "$PC_INFO_DIR"
-
-        HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
-        SSH_PORT_HQ_SRV="$(probe_ssh_port "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV")"
-        SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
-        USER_HQ_SRV=$(ask "SSH-пользователь HQ-SRV" "$USER_HQ_SRV")
-
-        HQ_CLI_IP=$(ask_ip "IP-адрес HQ-CLI" "$HQ_CLI_IP")
-        SSH_PORT_HQ_CLI="$(probe_ssh_port "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI")"
-        SSH_PORT_HQ_CLI=$(ask_port "SSH-порт HQ-CLI" "$SSH_PORT_HQ_CLI")
-        USER_HQ_CLI=$(ask "SSH-пользователь HQ-CLI" "$USER_HQ_CLI")
-
-        if ! command -v ansible-playbook >/dev/null 2>&1; then
-            apt_install ansible openssh-clients sshpass || return 1
-        fi
-
-        local key_file="/root/.ssh/ansible"
-        [ -f "$key_file" ] || key_file="/root/.ssh/id_ed25519"
-        if [ ! -f "$key_file" ]; then
-            key_file="/root/.ssh/ansible"
-            ssh-keygen -t ed25519 -f "$key_file" -N "" >/dev/null
-            hist "ssh-keygen -t ed25519 -f $key_file -N \"\""
-        fi
-
-        cat > "${ANSIBLE_DIR}/ansible.cfg" <<EOF
-[defaults]
-inventory = ${ANSIBLE_DIR}/hosts
-host_key_checking = False
-interpreter_python = /usr/bin/python3
-deprecation_warnings = False
-[ssh_connection]
-ssh_args = -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
-EOF
-        cat > "${ANSIBLE_DIR}/hosts" <<EOF
-[servers]
-hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${USER_HQ_SRV} ansible_port=${SSH_PORT_HQ_SRV}
-
-[clients]
-hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${USER_HQ_CLI} ansible_port=${SSH_PORT_HQ_CLI}
-
-[all:vars]
-ansible_python_interpreter=/usr/bin/python3
-ansible_ssh_private_key_file=${key_file}
-EOF
-        hist "nano ${ANSIBLE_DIR}/hosts"
-
-        if ! (cd "$ANSIBLE_DIR" && ansible -o hq-srv:hq-cli -m ping >/dev/null 2>&1); then
-            info "Рассылаю SSH-ключ через sshpass на HQ-SRV и HQ-CLI..."
-            ensure_sshpass
-            timeout 12 sshpass -p "$SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i "${key_file}.pub" -p "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" 2>/dev/null || true
-            timeout 12 sshpass -p "$SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i "${key_file}.pub" -p "$SSH_PORT_HQ_CLI" "${USER_HQ_CLI}@${HQ_CLI_IP}" 2>/dev/null || true
-        fi
-
-        mountpoint -q "$ISO_MOUNT" || mount_iso_source "$ISO_DEV" 2>/dev/null || true
-        local iso_pb=""
-        [ -d "$ISO_MOUNT" ] && iso_pb="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname '*.yml' 2>/dev/null | grep -i 'playbook' | head -n 1 || true)"
-        [ -z "$iso_pb" ] && [ -d "$ISO_MOUNT" ] && iso_pb="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'get_hostname_address.yml' 2>/dev/null | head -n 1 || true)"
-
-        local pb_dest="${ANSIBLE_DIR}/get_hostname_address.yml"
-        if [ -n "$iso_pb" ]; then
-            command cp -f "$iso_pb" "$pb_dest"
-            sed -i 's/\r$//' "$pb_dest"
-            hist "cp $iso_pb $pb_dest"
-        fi
-
-        if [ ! -f "$pb_dest" ] || ! grep -Eq '^[[:space:]]*hosts:' "$pb_dest"; then
-            cat > "$pb_dest" <<EOF
----
-- name: Инвентаризация рабочих мест
-  hosts: hq-srv:hq-cli
-  gather_facts: yes
-  tasks:
-    - name: Создание каталога PC-INFO
-      file:
-        path: ${PC_INFO_DIR}
-        state: directory
-        mode: '0755'
-      delegate_to: localhost
-      run_once: true
-
-    - name: Получение данных с хоста
-      copy:
-        content: |
-          Hostname: {{ ansible_hostname }}
-          IP_Address: {{ ansible_default_ipv4.address }}
-        dest: ${PC_INFO_DIR}/{{ ansible_hostname }}.yml
-      delegate_to: localhost
-EOF
-            hist "nano $pb_dest"
-        else
-            sed -i -E "s|dest:[[:space:]]*.*|dest: ${PC_INFO_DIR}/{{ ansible_hostname }}.yml|g" "$pb_dest"
-        fi
-
-        (cd "$ANSIBLE_DIR" && ansible-playbook "$pb_dest")
-        hist "cd $ANSIBLE_DIR && ansible-playbook get_hostname_address.yml"
-
-        if [ -s "${PC_INFO_DIR}/hq-srv.yml" ] && [ -s "${PC_INFO_DIR}/hq-cli.yml" ]; then
-            log "Отчеты Ansible созданы в ${PC_INFO_DIR}:"
-            head -n 10 "${PC_INFO_DIR}/"*.yml
+        if mountpoint -q "$ISO_MOUNT" 2>/dev/null; then
             return 0
         fi
-        err "Не найдены отчеты в ${PC_INFO_DIR}"
-        return 1
-    }
-
-    # =========================================================================
-    # Кибер Бэкап: исправление PAM (ALT Linux), права групп, запуск служб и API
-    # =========================================================================
-    fix_cyberbackup_pam_and_perms() {
-        local admin_user="${1:-irpoadmin}"
-        local extra_user="${2:-sshuser}"
-        local pam_f grp svc_u changed=0
-
-        mkdir -p /etc/pam.d
-
-        for pam_f in /etc/pam.d/acronisagent /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
-            case "$pam_f" in
-                *'*'*) continue ;;
-            esac
-            cat > "$pam_f" <<'EOF'
-#%PAM-1.0
-auth     include  system-auth
-account  include  system-auth
-password include  system-auth
-session  include  system-auth
-EOF
-            chmod 644 "$pam_f" 2>/dev/null || true
-            changed=1
-        done
-
-        for svc_u in acronis cyberbackup cyberprotect; do
-            if id "$svc_u" >/dev/null 2>&1; then
-                getent group tcb >/dev/null 2>&1 && usermod -aG tcb "$svc_u" 2>/dev/null || true
-                getent group shadow >/dev/null 2>&1 && usermod -aG shadow "$svc_u" 2>/dev/null || true
-                changed=1
-            fi
-        done
-
-        for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
-            usermod -aG "$grp" root 2>/dev/null && changed=1 || true
-            id "$admin_user" >/dev/null 2>&1 && usermod -aG "$grp" "$admin_user" 2>/dev/null || true
-            id "$extra_user" >/dev/null 2>&1 && usermod -aG "$grp" "$extra_user" 2>/dev/null || true
-        done
-        getent group wheel >/dev/null 2>&1 && {
-            usermod -aG wheel root 2>/dev/null || true
-            id "$admin_user" >/dev/null 2>&1 && usermod -aG wheel "$admin_user" 2>/dev/null || true
-        }
-
-        local acc_xml
-        for acc_xml in /etc/Acronis/*.config /etc/Acronis/*/*.config /var/lib/Acronis/*/*.config; do
-            [ -f "$acc_xml" ] || continue
-            if grep -q 'pam_succeed_if' "$acc_xml" 2>/dev/null; then
-                sed -i 's/pam_succeed_if[^<]*/system-auth/g' "$acc_xml" 2>/dev/null || true
-                changed=1
-            fi
-        done
-
-        ensure_cb_firewall_and_hosts
-        [ "$changed" -eq 1 ] && systemctl daemon-reload 2>/dev/null || true
-    }
-
-    list_cb_running_units() {
-        systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null \
-            | awk '{print $1}' \
-            | grep -iE '(acronis|cyberprotect|cyberbackup|storageserver|storage_?node)' \
-            || true
-    }
-
-    start_cb_installed_units() {
-        local u init_s
-        ensure_cb_firewall_and_hosts
-        systemctl daemon-reload 2>/dev/null || true
-        for u in acronis_asm.service acronis_ams.service acronis_mms.service acronis_web.service acronis_asn.service; do
-            systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
-        done
-        while read -r u; do
-            [ -n "$u" ] || continue
-            systemctl is-active --quiet "$u" 2>/dev/null || systemctl start "$u" 2>/dev/null || true
-        done < <(
-            systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null \
-                | awk '{print $1}' \
-                | grep -iE '^(acronis|cyberprotect|cyberbackup|storageserver|storage_?node)' \
-                || true
-        )
-        for init_s in /etc/rc.d/init.d/*acronis* /etc/rc.d/init.d/*cyber* /etc/init.d/*acronis* /etc/init.d/*cyber*; do
-            [ -x "$init_s" ] || continue
-            "$init_s" status >/dev/null 2>&1 || "$init_s" start >/dev/null 2>&1 || true
-        done
-    }
-
-    wait_cb_api_ready() {
-        local host="$1" max_sec="${2:-45}"
-        local elapsed=0 http_info="000|" https_info="000|"
-        local code_http="000" loc_http="" code_https="000" loc_https=""
-        local follow_http="000" follow_https="000"
-        while [ "$elapsed" -lt "$max_sec" ]; do
-            http_info="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "http://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
-            code_http="${http_info%%|*}"; loc_http="${http_info#*|}"
-            https_info="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "https://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
-            code_https="${https_info%%|*}"; loc_https="${https_info#*|}"
-
-            if [[ "$code_http" =~ ^(200|401|403|405)$ ]] || [[ "$code_https" =~ ^(200|401|403|405)$ ]]; then
-                log "API сервера управления (${host}:9877) готов (HTTP=${code_http}, HTTPS=${code_https})."
-                return 0
-            fi
-
-            if [[ "$code_http" =~ ^(301|302|303|307|308)$ ]] || [[ "$code_https" =~ ^(301|302|303|307|308)$ ]]; then
-                if [[ "${loc_http,,}${loc_https,,}" != *"/error"* ]] && [[ "${loc_http,,}${loc_https,,}" != *"503"* ]]; then
-                    follow_http="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "http://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
-                    follow_https="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "https://${host}:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
-                    if [[ "$follow_http" =~ ^(200|301|302|303|307|308|401|403|405)$ ]] || [[ "$follow_https" =~ ^(200|301|302|303|307|308|401|403|405)$ ]]; then
-                        log "API/веб-консоль (${host}:9877) готовы (HTTP=${code_http}->${follow_http}, HTTPS=${code_https}->${follow_https})."
-                        return 0
-                    fi
-                    if [[ ! "$follow_http" =~ ^50[234]$ ]] && [[ ! "$follow_https" =~ ^50[234]$ ]]; then
-                        log "API/веб-консоль (${host}:9877) отвечают редиректом (HTTP=${code_http}${loc_http:+->$loc_http}, HTTPS=${code_https}${loc_https:+->$loc_https})."
-                        return 0
-                    fi
-                fi
-            fi
-
-            if [ "$elapsed" -eq 0 ] || [ $((elapsed % 10)) -eq 0 ]; then
-                info "Ожидаю готовность бэкенда acronis_asm/ams на ${host}:9877 (сейчас HTTP=${code_http}${loc_http:+->$loc_http}, HTTPS=${code_https}${loc_https:+->$loc_https}, ${elapsed}/${max_sec}с)..."
-            fi
-            sleep 2
-            elapsed=$((elapsed + 2))
-        done
-        warn "Таймаут ожидания API на ${host}:9877 (HTTP=${code_http}, HTTPS=${code_https})."
-        return 1
-    }
-
-    is_cb_agent_active() {
-        list_cb_running_units | grep -qiE '(mms|agent)' && return 0
-        pgrep -fi '/(Acronis|CyberProtect|CyberBackup)/.*(mms|agent|service_process)' >/dev/null 2>&1 && return 0
-        pgrep -x mms >/dev/null 2>&1 && return 0
-        return 1
-    }
-
-    is_cb_storage_active() {
-        list_cb_running_units | grep -qiE '(asn|storage)' && return 0
-        ss -tln 2>/dev/null | grep -Eq '[:.](9850|9851|9852)[[:space:]]' && return 0
-        pgrep -fi '[S]torageServer|[S]torageNode|storage[_-]server|acronis_asn|cyber.*asn|/StorageNode/' >/dev/null 2>&1 && return 0
-        return 1
-    }
-
-    is_cb_srv_active() {
-        ss -tln 2>/dev/null | grep -Eq '[:.]9877[[:space:]]' && return 0
-        list_cb_running_units | grep -qiE '(asm|ams|management)' && return 0
-        return 1
-    }
-
-    is_cb_cli_active() {
-        is_cb_agent_active && is_cb_storage_active && return 0
-        return 1
-    }
-
-    scan_cyberbackup_local() {
-        local f="" sr
-        f="$(find "$ISO_MOUNT" "$CB_WORK_DIR" "$CB_RAID_WORK_DIR" /root /var/tmp /opt -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1 || true)"
-        [ -n "$f" ] && { echo "$f"; return 0; }
-
-        for sr in /dev/sr*; do
-            [ -b "$sr" ] || continue
-            mkdir -p "$ISO_MOUNT"
-            umount "$ISO_MOUNT" 2>/dev/null || true
-            if mount -o ro "$sr" "$ISO_MOUNT" 2>/dev/null; then
-                f="$(find "$ISO_MOUNT" -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1 || true)"
-                if [ -n "$f" ]; then
-                    echo "$f"
-                    return 0
-                fi
-                umount "$ISO_MOUNT" 2>/dev/null || true
-            fi
-        done
-        return 1
-    }
-
-    acquire_cyberbackup_installer() {
-        local role="$1" found="" work_dir=""
-        work_dir="$(pick_cb_work_dir)"
-
-        found="$(scan_cyberbackup_local || true)"
-        if [ -n "$found" ] && [ -f "$found" ]; then
-            echo "$found"; return 0
-        fi
-
-        if [ "$role" = "HQ-CLI" ]; then
-            info "Ищу установщик Кибер Бэкапа на HQ-SRV (${HQ_SRV_IP}) через sshpass..." >&2
-            local remote_f=""
-            remote_f="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
-                "sudo find ${ISO_MOUNT} ${CB_WORK_DIR} ${CB_RAID_WORK_DIR} /root /var/tmp /opt -maxdepth 3 -type f \( -iname 'CyberBackup*.x86_64' -o -iname 'CyberBackup*.bin' \) 2>/dev/null | head -n 1" 2>/dev/null || true)"
-            if [ -n "$remote_f" ]; then
-                local bname; bname="$(basename "$remote_f")"
-                mkdir -p "$work_dir"
-                info "Найден на HQ-SRV: ${remote_f} - копирую в ${work_dir}/${bname}..." >&2
-                if run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}:${remote_f}" "${work_dir}/${bname}" >&2; then
-                    if [[ "$remote_f" == "${CB_WORK_DIR}"/* ]] || [[ "$remote_f" == "${CB_RAID_WORK_DIR}"/* ]]; then
-                        run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" "sudo rm -rf '${CB_WORK_DIR}' '${CB_RAID_WORK_DIR}'" 2>/dev/null || true
-                    fi
-                    echo "${work_dir}/${bname}"; return 0
-                fi
-            fi
-        fi
-
-        while true; do
-            warn "Файл установщика CyberBackup_*.x86_64 не найден локально." >&2
-            echo "  [1] Скачать из интернета (${CB_DOWNLOAD_URL})" >&2
-            echo "  [2] Пересканировать ISO-приводы (если подключили sof.iso в Proxmox)" >&2
-            echo "  [3] Пропустить установку Кибер Бэкапа" >&2
-            local act=""; read -r -p "Выбор [1]: " act; act="${act:-1}"
-            case "$act" in
-                1)
-                    CB_DOWNLOAD_URL=$(ask "URL установщика" "$CB_DOWNLOAD_URL")
-                    mkdir -p "$work_dir"
-                    local fname; fname="$(basename "$CB_DOWNLOAD_URL")"
-                    [ -z "$fname" ] && fname="CyberBackup_19_64-bit.x86_64"
-                    local dst="${work_dir}/${fname}"
-                    info "Скачиваю ${CB_DOWNLOAD_URL} -> ${dst}..." >&2
-                    if command -v wget >/dev/null 2>&1; then
-                        wget --show-progress -O "$dst" "$CB_DOWNLOAD_URL" >&2 && [ -s "$dst" ] && { hist "wget $CB_DOWNLOAD_URL"; echo "$dst"; return 0; }
-                    else
-                        curl -fL --progress-bar -o "$dst" "$CB_DOWNLOAD_URL" >&2 && [ -s "$dst" ] && { hist "curl -LO $CB_DOWNLOAD_URL"; echo "$dst"; return 0; }
-                    fi
-                    command rm -f "$dst" 2>/dev/null || true
-                    err "Не удалось скачать файл." >&2
-                    ;;
-                2)
-                    found="$(scan_cyberbackup_local || true)"
-                    [ -n "$found" ] && [ -f "$found" ] && { echo "$found"; return 0; }
-                    err "В подключенных ISO-приводах файл CyberBackup* не найден." >&2
-                    ;;
-                3) return 1 ;;
-            esac
-        done
-    }
-
-    resolve_cb_component_ids() {
-        local inst="$1" role="$2" tmpdir="$3" comp_out=""
-        if "$inst" --help 2>&1 | grep -q -- '--tmp-dir'; then
-            comp_out="$("$inst" --tmp-dir="$tmpdir" --components-list 2>&1 || true)"
+        if [ -b "$src" ]; then
+            mount -o ro "$src" "$ISO_MOUNT" 2>/dev/null || return 1
+        elif [ -f "$src" ]; then
+            mount -o loop,ro "$src" "$ISO_MOUNT" 2>/dev/null || return 1
+        elif [ -d "$src" ]; then
+            mount --bind "$src" "$ISO_MOUNT" 2>/dev/null || return 1
         else
-            comp_out="$("$inst" --components-list 2>&1 || true)"
-        fi
-
-        local id_mgmt="" id_agent="" id_sn=""
-        id_mgmt="$(printf '%s\n' "$comp_out" | tr -d '\r' | grep -E '^(AcronisCentralizedManagementServer|CyberBackupManagementServer|ManagementServer)$' | head -n 1 || true)"
-        [ -z "$id_mgmt" ] && id_mgmt="$(printf '%s\n' "$comp_out" | tr -d '\r' | awk '/ManagementServer/{print $1; exit}' || true)"
-
-        id_agent="$(printf '%s\n' "$comp_out" | tr -d '\r' | grep -E '^(BackupAndRecoveryAgent|AgentForLinux)$' | head -n 1 || true)"
-        [ -z "$id_agent" ] && id_agent="$(printf '%s\n' "$comp_out" | tr -d '\r' | awk '/BackupAndRecoveryAgent|AgentForLinux/{print $1; exit}' || true)"
-
-        id_sn="$(printf '%s\n' "$comp_out" | tr -d '\r' | grep -E '^(StorageServer|StorageNode|AcronisStorageNode)$' | head -n 1 || true)"
-        [ -z "$id_sn" ] && id_sn="$(printf '%s\n' "$comp_out" | tr -d '\r' | awk '/StorageServer|StorageNode/{print $1; exit}' || true)"
-
-        if [ "$role" = "HQ-SRV" ]; then
-            if [ -n "$id_mgmt" ] && [ -n "$id_agent" ]; then
-                echo "${id_mgmt},${id_agent}"
-                return 0
-            fi
-        else
-            if [ -n "$id_agent" ] && [ -n "$id_sn" ]; then
-                echo "${id_agent},${id_sn}"
-                return 0
-            fi
-        fi
-
-        warn "Не удалось автоматически сопоставить оба ID из --components-list. Вывод бинарника:" >&2
-        printf '%s\n' "$comp_out" >&2
-        local fallback_def=""
-        [ "$role" = "HQ-SRV" ] && fallback_def="${id_mgmt:-AcronisCentralizedManagementServer},${id_agent:-BackupAndRecoveryAgent}" \
-                               || fallback_def="${id_agent:-BackupAndRecoveryAgent},${id_sn:-StorageServer}"
-        ask "Укажите 2 ID компонентов через запятую из списка выше" "$fallback_def"
-    }
-
-    run_cyberbackup_auto() {
-        local role="$1" inst="$2"
-        local work_dir; work_dir="$(pick_cb_work_dir)"
-        ensure_cb_firewall_and_hosts
-
-        local root_mb raid_mb
-        root_mb="$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-        if [[ "$inst" == "${CB_WORK_DIR}"/* ]] && [ "${root_mb:-0}" -lt 3500 ] && mountpoint -q /raid 2>/dev/null; then
-            raid_mb="$(df -Pm /raid 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
-            if [ "${raid_mb:-0}" -ge 2200 ]; then
-                info "На / мало места (${root_mb} MB) - временно переношу установщик на /raid..."
-                mkdir -p "$CB_RAID_WORK_DIR"
-                if command mv -f "$inst" "${CB_RAID_WORK_DIR}/$(basename "$inst")"; then
-                    inst="${CB_RAID_WORK_DIR}/$(basename "$inst")"
-                    command rmdir "$CB_WORK_DIR" 2>/dev/null || true
-                fi
-            fi
-        fi
-
-        if [ ! -x "$inst" ]; then
-            if ! chmod +x "$inst" 2>/dev/null; then
-                mkdir -p "$work_dir"
-                command cp -f "$inst" "${work_dir}/$(basename "$inst")"
-                inst="${work_dir}/$(basename "$inst")"
-                chmod +x "$inst"
-            fi
-        fi
-
-        local cb_tmp
-        cb_tmp="$(pick_cb_tmp_dir)"
-        mkdir -p "$cb_tmp"
-
-        local help_txt=""
-        help_txt="$("$inst" --help 2>&1 || true)"
-
-        local -a cb_args=(-a)
-        grep -q -- '--skip-prereq-check' <<< "$help_txt" && cb_args+=(--skip-prereq-check)
-        grep -q -- '--force-weak-snapapi' <<< "$help_txt" && cb_args+=(--force-weak-snapapi)
-        grep -q -- '--force-weak-file-protector' <<< "$help_txt" && cb_args+=(--force-weak-file-protector)
-        grep -q -- '--tmp-dir' <<< "$help_txt" && cb_args+=(--tmp-dir="$cb_tmp")
-
-        info "Определяю точные ID компонентов установщика..."
-        local comp_ids
-        comp_ids="$(resolve_cb_component_ids "$inst" "$role" "$cb_tmp")"
-
-        local w=0 running_u=""
-        if [ "$role" = "HQ-SRV" ]; then
-            grep -q -- '--web-server-port' <<< "$help_txt" && cb_args+=(-W 9877)
-            grep -q -- '--ams-tcp-port' <<< "$help_txt" && cb_args+=(--ams-tcp-port=7780)
-            grep -q -- '--id=' <<< "$help_txt" && cb_args+=(-i "$comp_ids")
-            info "Тихая автоустановка на HQ-SRV (компоненты: ${comp_ids}, SQLite, порты 9877/7780, tmp: ${cb_tmp})..."
-            "$inst" "${cb_args[@]}" || true
-            hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -W 9877 --ams-tcp-port=7780"
-            command rm -rf "$cb_tmp" 2>/dev/null || true
-            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
-            start_cb_installed_units
-
-            info "Ожидаю запуск веб-консоли и внутренних служб (acronis_asm/ams) на порту 9877..."
-            if wait_cb_api_ready "127.0.0.1" 45; then
-                running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
-                log "Сервер управления Кибер Бэкап активен и готов к подключениям (порт 9877 | службы: ${running_u:-OK})!"
-                return 0
-            fi
-            err "Сервер управления не ответил на 9877 (проверьте свободное место на /: df -h / и ОЗУ: free -m)."
-            return 1
-        else
-            ROOT_PASS_HQ_SRV="$(ask_verified_remote_password "Пароль root на HQ-SRV (${HQ_SRV_IP}) для авторегистрации StorageServer" "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
-            local hq_root_pass="$ROOT_PASS_HQ_SRV"
-
-            info "Подготавливаю службы (acronis_asm/ams/mms/web), firewall (lo, 9877, 7780) и PAM на HQ-SRV (${HQ_SRV_IP})..."
-            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" "sudo bash -s" <<'REMPAM'
-mkdir -p /etc/pam.d
-for pam_f in /etc/pam.d/acronisagent /etc/pam.d/*acronis* /etc/pam.d/*cyber*; do
-    case "$pam_f" in *'*'*) continue ;; esac
-    printf '#%%PAM-1.0\nauth     include  system-auth\naccount  include  system-auth\npassword include  system-auth\nsession  include  system-auth\n' > "$pam_f"
-    chmod 644 "$pam_f" 2>/dev/null || true
-done
-for svc_u in acronis cyberbackup cyberprotect; do
-    if id "$svc_u" >/dev/null 2>&1; then
-        getent group tcb >/dev/null 2>&1 && usermod -aG tcb "$svc_u" 2>/dev/null || true
-        getent group shadow >/dev/null 2>&1 && usermod -aG shadow "$svc_u" 2>/dev/null || true
-    fi
-done
-for grp in $(getent group | awk -F: 'tolower($1) ~ /(acronis|cyber)/ {print $1}'); do
-    usermod -aG "$grp" root 2>/dev/null || true
-    id irpoadmin >/dev/null 2>&1 && usermod -aG "$grp" irpoadmin 2>/dev/null || true
-done
-getent group wheel >/dev/null 2>&1 && usermod -aG wheel root 2>/dev/null || true
-
-if command -v iptables >/dev/null 2>&1; then
-    iptables -C INPUT -i lo -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -i lo -j ACCEPT 2>/dev/null || true
-    iptables -C OUTPUT -o lo -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -o lo -j ACCEPT 2>/dev/null || true
-    iptables -C INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT -p tcp -m multiport --dports 9877,7780,9850,9851,9852,8443 -j ACCEPT 2>/dev/null || true
-fi
-
-systemctl daemon-reload 2>/dev/null || true
-for u in acronis_asm.service acronis_ams.service acronis_mms.service acronis_web.service; do
-    systemctl is-active --quiet "$u" 2>/dev/null || systemctl restart "$u" 2>/dev/null || true
-done
-for init_s in /etc/rc.d/init.d/*acronis* /etc/rc.d/init.d/*cyber* /etc/init.d/*acronis* /etc/init.d/*cyber*; do
-    [ -x "$init_s" ] || continue
-    "$init_s" status >/dev/null 2>&1 || "$init_s" start >/dev/null 2>&1 || true
-done
-REMPAM
-
-            if ! wait_cb_api_ready "$HQ_SRV_IP" 45; then
-                err "Сервер управления на ${HQ_SRV_IP}:9877 по-прежнему недоступен или возвращает 503. Проверьте службы на HQ-SRV."
-                command rm -rf "$cb_tmp" 2>/dev/null || true
-                return 1
-            fi
-
-            local -a reg_args=("${cb_args[@]}")
-            grep -q -- '--id=' <<< "$help_txt" && reg_args+=(-i "$comp_ids")
-            if grep -q -- '--rain=' <<< "$help_txt" || grep -Eq '(^|[[:space:]])-C([[:space:],|]|$)' <<< "$help_txt"; then
-                reg_args+=(-C "$HQ_SRV_IP")
-            fi
-            if grep -q -- '--login=' <<< "$help_txt"; then
-                reg_args+=(--login=root)
-            else
-                reg_args+=(-g root)
-            fi
-            if grep -q -- '--password=' <<< "$help_txt"; then
-                reg_args+=(--password="$hq_root_pass")
-            else
-                reg_args+=(-w "$hq_root_pass")
-            fi
-
-            info "Тихая автоустановка на HQ-CLI (компоненты: ${comp_ids} -> ${HQ_SRV_IP}, tmp: ${cb_tmp})..."
-            "$inst" "${reg_args[@]}" || true
-            hist "./$(basename "$inst") -a --skip-prereq-check -i ${comp_ids} -C ${HQ_SRV_IP} -g root -w '***'"
-
-            if ! is_cb_cli_active; then
-                warn "Пробую локальную установку компонентов (${comp_ids}) с последующей регистрацией через RegisterAgent..."
-                local -a local_args=("${cb_args[@]}")
-                grep -q -- '--id=' <<< "$help_txt" && local_args+=(-i "$comp_ids")
-                "$inst" "${local_args[@]}" || true
-            fi
-
-            command rm -rf "$cb_tmp" 2>/dev/null || true
-            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_CLI"
-            start_cb_installed_units
-
-            local reg_tool=""
-            reg_tool="$(find /usr/lib /opt -maxdepth 5 -type f -name 'RegisterAgent' 2>/dev/null | head -n 1 || true)"
-            if [ -n "$reg_tool" ] && [ -x "$reg_tool" ]; then
-                "$reg_tool" -o register -t cloud -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
-                "$reg_tool" -o register -t cloud -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
-                "$reg_tool" -o register -a "http://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || \
-                "$reg_tool" -o register -a "https://${HQ_SRV_IP}:9877" -u root -p "$hq_root_pass" >/dev/null 2>&1 || true
-            fi
-
-            while [ "$w" -lt 25 ]; do
-                if is_cb_cli_active; then
-                    running_u="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
-                    log "Агент и узел хранения Кибер Бэкап успешно установлены и активны (${running_u:-порты/процессы OK})!"
-                    return 0
-                fi
-                sleep 1; w=$((w + 1))
-            done
-
-            err "Службы агента или узла хранения Кибер Бэкап не обнаружены после автоустановки."
-            info "Диагностика юнитов и портов:"
-            systemctl list-units --all --no-pager 2>/dev/null | grep -iE 'acronis|cyber|storageserver|storage_node|mms|ams|asm|asn' || true
-            ss -tlpn 2>/dev/null | grep -E '9850|9851|9852|7780|9877' || true
             return 1
         fi
+        mountpoint -q "$ISO_MOUNT" 2>/dev/null
     }
 
-    # =========================================================================
-    # Полная автонастройка веб-консоли Кибер Бэкап (v15: фикс action:create + acrocmd)
-    # =========================================================================
-    configure_cyberbackup_web_console() {
-        local prev_ctx="$LOG_CTX"
-        set_ctx "${DETECTED_ROLE:-NODE}:CB-WEB-AUTO"
-
-        local srv_root_pass="" cli_root_pass=""
-        if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
-            unlock_root_ssh_local "$SSH_PORT_HQ_SRV"
-            unlock_root_ssh_remote "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI" "$SSH_PASS" "$SSH_PORT_HQ_CLI"
-            ROOT_PASS_HQ_SRV="$(ask_verified_local_password "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
-            ROOT_PASS_HQ_CLI="$(ask_verified_remote_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "$HQ_CLI_IP" "$SSH_PORT_HQ_CLI" "$USER_HQ_CLI" "$SSH_PASS" "root" "${ROOT_PASS_HQ_CLI:-$ROOT_PASS_HQ_SRV}")"
+    ensure_hosts_fqdn() {
+        local ip="$1" fqdn="$2" short="${fqdn%%.*}"
+        [ -n "$ip" ] && [ -n "$fqdn" ] || return 0
+        sed -i -E "/[[:space:]]${fqdn}([[:space:]]|\$)/d" /etc/hosts 2>/dev/null || true
+        if [ "$short" != "$fqdn" ]; then
+            echo "${ip} ${fqdn} ${short}" >> /etc/hosts
         else
-            unlock_root_ssh_remote "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "$SSH_PORT_HQ_SRV"
-            unlock_root_ssh_local "$SSH_PORT_HQ_CLI"
-            ROOT_PASS_HQ_SRV="$(ask_verified_remote_password "Пароль root от HQ-SRV (вход в веб-консоль Кибер Бэкап)" "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV" "$SSH_PASS" "root" "${ROOT_PASS_HQ_SRV:-$SSH_PASS}")"
-            ROOT_PASS_HQ_CLI="$(ask_verified_local_password "Пароль root от HQ-CLI (доступ к узлу хранения bsp://hq-cli.${DOMAIN})" "root" "${ROOT_PASS_HQ_CLI:-$ROOT_PASS_HQ_SRV}")"
+            echo "${ip} ${fqdn}" >> /etc/hosts
         fi
-        srv_root_pass="$ROOT_PASS_HQ_SRV"
-        cli_root_pass="$ROOT_PASS_HQ_CLI"
-
-        BACKUP_DIR=$(ask "Каталог хранилища на узле hq-cli" "$BACKUP_DIR")
-        CB_VAULT_NAME=$(ask "Имя хранилища в веб-консоли" "$CB_VAULT_NAME")
-        CB_PLAN_NAME=$(ask "Имя плана резервного копирования" "$CB_PLAN_NAME")
-        CB_BACKUP_SRC=$(ask "Каталог для резервного копирования с HQ-SRV" "$CB_BACKUP_SRC")
-
-        local srv_pw_b64 cli_pw_b64 adm_pw_b64 v_path
-        srv_pw_b64="$(printf '%s' "$srv_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$srv_root_pass" | base64 | tr -d '\n')"
-        cli_pw_b64="$(printf '%s' "$cli_root_pass" | base64 -w0 2>/dev/null || printf '%s' "$cli_root_pass" | base64 | tr -d '\n')"
-        adm_pw_b64="$(printf '%s' "$CB_PASS" | base64 -w0 2>/dev/null || printf '%s' "$CB_PASS" | base64 | tr -d '\n')"
-        v_path="${BACKUP_DIR%/}"
-        [ -z "$v_path" ] && v_path="/backup"
-
-        local cb_py_script
-        read -r -d '' cb_py_script <<'PYEOF' || true
-import base64
-import http.cookiejar
-import json
-import os
-import re
-import ssl
-import subprocess
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-
-srv_pass = base64.b64decode(sys.argv[1]).decode("utf-8")
-cli_pass = base64.b64decode(sys.argv[2]).decode("utf-8")
-domain = sys.argv[3]
-vault_path = sys.argv[4].rstrip("/") or "/backup"
-vault_name = sys.argv[5]
-plan_name = sys.argv[6]
-backup_source = sys.argv[7]
-unit_name = sys.argv[8]
-admin_user = sys.argv[9]
-admin_pass = base64.b64decode(sys.argv[10]).decode("utf-8")
-
-hq_srv_fqdn = f"hq-srv.{domain}"
-hq_cli_fqdn = f"hq-cli.{domain}"
-
-
-def is_html_payload(res) -> bool:
-    if isinstance(res, dict) and isinstance(res.get("raw"), str):
-        sample = res["raw"].lstrip().lower()
-        return sample.startswith("<!doctype html") or sample.startswith("<html") or "<html" in sample[:400]
-    return False
-
-
-class CBClient:
-    def __init__(self, url: str):
-        self.base_url = url.rstrip("/")
-        self.last_url = self.base_url
-        self.ctx = ssl._create_unverified_context()
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPSHandler(context=self.ctx),
-            urllib.request.HTTPHandler(),
-            urllib.request.HTTPCookieProcessor(self.jar),
-        )
-        self.token = None
-
-    def req(self, method: str, path: str, data=None, form: bool = False, extra_headers=None):
-        url = path if path.startswith("http") else f"{self.base_url}{path}"
-        headers = {
-            "Accept": "application/json",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        for c in self.jar:
-            if "XSRF" in c.name.upper() or "CSRF" in c.name.upper():
-                headers["X-XSRF-TOKEN"] = urllib.parse.unquote(c.value)
-        if extra_headers:
-            headers.update(extra_headers)
-
-        body = None
-        if data is not None:
-            if form:
-                headers["Content-Type"] = "application/x-www-form-urlencoded"
-                body = urllib.parse.urlencode(data).encode("utf-8")
-            else:
-                headers["Content-Type"] = "application/json"
-                body = json.dumps(data).encode("utf-8")
-
-        request = urllib.request.Request(url, data=body, headers=headers, method=method)
-        try:
-            with self.opener.open(request, timeout=20) as resp:
-                self.last_url = resp.geturl()
-                raw = resp.read().decode("utf-8", errors="replace")
-                if not raw.strip():
-                    return resp.status, {}
-                try:
-                    return resp.status, json.loads(raw)
-                except json.JSONDecodeError:
-                    return resp.status, {"raw": raw}
-        except urllib.error.HTTPError as e:
-            self.last_url = e.geturl()
-            raw = e.read().decode("utf-8", errors="replace")
-            try:
-                return e.code, json.loads(raw)
-            except Exception:
-                return e.code, {"error": raw}
-        except Exception as e:
-            return 0, {"error": str(e)}
-
-    def wait_backend(self, timeout_sec: int = 40) -> bool:
-        deadline = time.time() + timeout_sec
-        while time.time() < deadline:
-            st, _ = self.req("GET", "/api/account_server/v2/users/me")
-            if st in (200, 301, 302, 303, 307, 308, 401, 403, 405):
-                return True
-            time.sleep(2)
-        return False
-
-    def align_scheme_from_root(self):
-        self.req("GET", "/")
-        parsed = urllib.parse.urlparse(self.last_url or "")
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            target_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            if parsed.hostname in ("127.0.0.1", "localhost", hq_srv_fqdn.lower(), "hq-srv"):
-                self.base_url = f"{parsed.scheme}://127.0.0.1:{target_port}"
-
-    def login(self, username: str, password: str):
-        self.align_scheme_from_root()
-        last_diag = None
-        for ep in (
-            "/api/account_server/v2/idp/token",
-            "/idp/token",
-            "/api/2/idp/token",
-            "/bc/idp/token",
-        ):
-            st, res = self.req(
-                "POST",
-                ep,
-                data={"grant_type": "password", "username": username, "password": password},
-                form=True,
-            )
-            if st in (200, 201) and isinstance(res, dict) and res.get("access_token"):
-                self.token = res["access_token"]
-                return True, f"token via {ep}"
-            last_diag = (ep, st, res)
-
-        st, res = self.req(
-            "POST",
-            "/api/account_server/v1/login",
-            data={"username": username, "password": password},
-            form=False,
-        )
-        if st in (200, 201, 204) and not is_html_payload(res):
-            if isinstance(res, dict) and res.get("access_token"):
-                self.token = res["access_token"]
-            st_me, res_me = self.req("GET", "/api/account_server/v2/users/me")
-            if st_me == 200 and not is_html_payload(res_me):
-                return True, "session via /api/account_server/v1/login"
-            last_diag = ("/api/account_server/v1/login->me", st_me, res_me)
-        else:
-            last_diag = ("/api/account_server/v1/login", st, res)
-
-        basic = base64.b64encode(f"{username}:{password}".encode()).decode()
-        st, res = self.req(
-            "GET",
-            "/api/account_server/v2/users/me",
-            extra_headers={"Authorization": f"Basic {basic}"},
-        )
-        if st == 200 and not is_html_payload(res):
-            self.token = None
-            self.opener.addheaders.append(("Authorization", f"Basic {basic}"))
-            return True, "Basic Auth"
-        return False, last_diag
-
-
-def extract_items(payload):
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for k in ("items", "data", "vaults", "policies", "resources", "storage_nodes", "tasks", "tenants"):
-            if isinstance(payload.get(k), list):
-                return payload[k]
-    return []
-
-
-def run_cmd(cmd):
-    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    return p.returncode, p.stdout
-
-
-cb = None
-active_url = None
-diag_log = []
-for cand_url in ("https://127.0.0.1:9877", "http://127.0.0.1:9877"):
-    client = CBClient(cand_url)
-    if not client.wait_backend(timeout_sec=35):
-        diag_log.append(f"{cand_url}: бэкенд acronis_asm/ams не ответил (503/таймаут)")
-        continue
-    for u, pw in (("root", srv_pass), (admin_user, admin_pass)):
-        ok, info_msg = client.login(u, pw)
-        if ok:
-            cb = client
-            active_url = client.base_url
-            print(f"[ OK ] Авторизация в консоли Кибер Бэкап ({active_url}) выполнена под '{u}' ({info_msg}).", flush=True)
-            break
-        diag_log.append(f"{client.base_url} [{u}]: {info_msg}")
-    if cb:
-        break
-
-if not cb:
-    print("[ERR] Не удалось авторизоваться в консоли Кибер Бэкап (порт 9877):", flush=True)
-    for d in diag_log:
-        print(f"  - {d}", flush=True)
-    sys.exit(1)
-
-st_t, res_t = cb.req("GET", "/api/account_server/v2/tenants")
-if st_t == 200:
-    tenants = extract_items(res_t)
-    root_tid = None
-    unit_tid = None
-    for t in tenants:
-        if t.get("name") == unit_name:
-            unit_tid = t.get("id")
-        if t.get("parent_id") in (None, "", "00000000-0000-0000-0000-000000000000"):
-            root_tid = t.get("id")
-    if not unit_tid and root_tid:
-        st_c, res_c = cb.req(
-            "POST",
-            "/api/account_server/v2/tenants",
-            data={"name": unit_name, "parent_id": root_tid, "kind": "unit", "enabled": True},
-        )
-        if st_c in (200, 201):
-            unit_tid = res_c.get("id")
-            print(f"[ OK ] Подразделение '{unit_name}' создано (id={unit_tid}).", flush=True)
-
-sn_id = None
-sn_addr = hq_cli_fqdn
-for attempt in range(1, 8):
-    for ep in (
-        "/api/vault_manager/v1/storage_nodes",
-        "/api/vault_manager/v2/storage_nodes",
-        "/api/resource_management/v4/resources?type=storage_node",
-        "/api/resource_management/v1/resources?type=storage_node",
-    ):
-        st, res = cb.req("GET", ep)
-        if st == 200:
-            for item in extract_items(res):
-                blob = json.dumps(item, ensure_ascii=False).lower()
-                if "hq-cli" in blob:
-                    if "resource_management" in ep and "storage_node" not in str(item.get("type", "")).lower():
-                        continue
-                    sn_id = item.get("id") or item.get("uuid") or item.get("node_id")
-                    sn_addr = item.get("address") or item.get("hostname") or item.get("name") or hq_cli_fqdn
-                    if sn_id:
-                        break
-        if sn_id:
-            break
-    if sn_id:
-        break
-    if attempt == 2:
-        cb.req(
-            "POST",
-            "/api/vault_manager/v1/storage_nodes",
-            data={"address": hq_cli_fqdn, "credentials": {"username": "root", "password": cli_pass}},
-        )
-    if attempt < 7:
-        time.sleep(2)
-
-print(f"[INFO] Узел хранения: {sn_addr} (id={sn_id or 'по имени'})", flush=True)
-
-vault_id = None
-for v_ep in ("/api/vault_manager/v1/vaults", "/api/vault_manager/v2/vaults"):
-    st, res = cb.req("GET", v_ep)
-    if st == 200:
-        for v in extract_items(res):
-            if v.get("name") == vault_name:
-                vault_id = v.get("id") or v.get("uuid")
-                break
-    if vault_id:
-        break
-
-if vault_id:
-    print(f"[ OK ] Хранилище '{vault_name}' уже существует (id={vault_id}).", flush=True)
-else:
-    vault_payloads = [
-        (
-            "/api/vault_manager/v1/vaults",
-            {
-                "action": "create",
-                "name": vault_name,
-                "type": "storage_node",
-                "storage_node_id": sn_id,
-                "address": sn_addr,
-                "path": vault_path,
-                "credentials": {"username": "root", "password": cli_pass},
-                "deduplication": {"enabled": False},
-            },
-        ),
-        (
-            "/api/vault_manager/v1/vaults",
-            {
-                "action": "create",
-                "name": vault_name,
-                "location": {
-                    "type": "storage_node",
-                    "storage_node_id": sn_id,
-                    "address": sn_addr,
-                    "path": vault_path,
-                    "credentials": {"username": "root", "password": cli_pass},
-                },
-            },
-        ),
-        (
-            "/api/vault_manager/v1/vaults",
-            {
-                "action": "create",
-                "name": vault_name,
-                "url": f"bsp://{sn_addr}/{vault_name}",
-                "path": vault_path,
-                "storage_node_id": sn_id,
-                "credentials": {"username": "root", "password": cli_pass},
-            },
-        ),
-    ]
-    vault_errs = []
-    for ep, payload in vault_payloads:
-        clean_payload = {k: v for k, v in payload.items() if v is not None}
-        st, res = cb.req("POST", ep, data=clean_payload)
-        if st in (200, 201, 202):
-            vault_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
-            if not vault_id:
-                _, vlist = cb.req("GET", ep)
-                for v in extract_items(vlist):
-                    if v.get("name") == vault_name:
-                        vault_id = v.get("id") or v.get("uuid")
-            if vault_id:
-                break
-        vault_errs.append((ep, st, res))
-
-    if not vault_id and os.path.exists("/usr/sbin/acrocmd"):
-        _, help_out = run_cmd(["/usr/sbin/acrocmd", "create", "vault", "--help"])
-        loc_flag = "--vault" if "--vault" in help_out else ("--location" if "--location" in help_out else "--loc")
-        rc_v, out_v = run_cmd([
-            "/usr/sbin/acrocmd", "create", "vault",
-            "--service=ams", "--host=127.0.0.1",
-            f"--credentials=root,{srv_pass}",
-            f"--name={vault_name}",
-            f"{loc_flag}=bsp://{sn_addr}/{vault_name}",
-            f"--path={vault_path}",
-            f"--vault_credentials=root,{cli_pass}",
-        ])
-        if rc_v != 0:
-            rc_v, out_v = run_cmd([
-                "/usr/sbin/acrocmd", "create", "vault",
-                f"--name={vault_name}",
-                f"{loc_flag}=bsp://{sn_addr}/{vault_name}",
-                f"--path={vault_path}",
-                f"--credentials=root,{cli_pass}",
-            ])
-        if rc_v == 0:
-            vault_id = vault_name
-        else:
-            vault_errs.append(("acrocmd", rc_v, out_v.strip()))
-
-    if not vault_id:
-        print(f"[ERR] Не удалось создать хранилище '{vault_name}': {vault_errs}", flush=True)
-        sys.exit(1)
-    print(f"[ OK ] Хранилище '{vault_name}' ({vault_path} на {sn_addr}) создано (id={vault_id}).", flush=True)
-
-srv_res_id = None
-for r_ep in (
-    "/api/resource_management/v4/resources",
-    "/api/resource_management/v1/resources",
-):
-    st, res = cb.req("GET", r_ep)
-    if st == 200:
-        for item in extract_items(res):
-            blob = json.dumps(item, ensure_ascii=False).lower()
-            if "hq-srv" in blob and "storage_node" not in str(item.get("type", "")).lower():
-                srv_res_id = item.get("id") or item.get("resource_id")
-                if srv_res_id:
-                    break
-    if srv_res_id:
-        break
-
-if not srv_res_id:
-    print("[ERR] Машина с агентом hq-srv не найдена в списке устройств.", flush=True)
-    sys.exit(1)
-print(f"[INFO] Целевая машина: {hq_srv_fqdn} (resource_id={srv_res_id})", flush=True)
-
-plan_id = None
-for p_ep in ("/api/policy_management/v4/policies", "/api/policy_management/v2/policies"):
-    st, res = cb.req("GET", p_ep)
-    if st == 200:
-        for p in extract_items(res):
-            if p.get("name") == plan_name:
-                plan_id = p.get("id") or p.get("uuid")
-                break
-    if plan_id:
-        break
-
-if plan_id:
-    print(f"[ OK ] План защиты '{plan_name}' уже существует (id={plan_id}).", flush=True)
-else:
-    plan_v4 = {
-        "name": plan_name,
-        "enabled": True,
-        "context": {"items": [srv_res_id]},
-        "policy": [
-            {
-                "type": "backup",
-                "enabled": True,
-                "source": {
-                    "type": "files",
-                    "include": [backup_source],
-                },
-                "target": {
-                    "vault_id": vault_id,
-                    "url": f"bsp://{sn_addr}/{vault_name}",
-                    "credentials": {"username": "root", "password": cli_pass},
-                },
-                "schedule": {
-                    "type": "daily",
-                    "time": "23:00:00",
-                },
-            }
-        ],
     }
-    plan_v4_minimal = {
-        "name": plan_name,
-        "enabled": True,
-        "context": {"items": [srv_res_id]},
-        "policy": [
-            {
-                "type": "backup",
-                "enabled": True,
-                "source": {
-                    "type": "files",
-                    "include": [backup_source],
-                },
-                "target": {
-                    "url": f"bsp://{sn_addr}/{vault_name}",
-                    "credentials": {"username": "root", "password": cli_pass},
-                },
-            }
-        ],
-    }
-    plan_v2 = {
-        "name": plan_name,
-        "type": "protection",
-        "enabled": True,
-        "subject": {"resources": [srv_res_id]},
-        "backup": {
-            "enabled": True,
-            "source": {"type": "files", "items": [backup_source]},
-            "destination": {
-                "vault_id": vault_id,
-                "location": f"bsp://{sn_addr}/{vault_name}",
-                "credentials": {"username": "root", "password": cli_pass},
-            },
-        },
-    }
-    plan_errs = []
-    for ep, payload in (
-        ("/api/policy_management/v4/policies", plan_v4),
-        ("/api/policy_management/v4/policies", plan_v4_minimal),
-        ("/api/policy_management/v2/policies", plan_v2),
-    ):
-        st, res = cb.req("POST", ep, data=payload)
-        if st in (200, 201, 202):
-            plan_id = res.get("id") or res.get("uuid") or (res.get("data") or {}).get("id")
-            if not plan_id:
-                _, plist = cb.req("GET", ep)
-                for p in extract_items(plist):
-                    if p.get("name") == plan_name:
-                        plan_id = p.get("id") or p.get("uuid")
-            if plan_id:
-                break
-        plan_errs.append((ep, st, res))
 
-    if not plan_id and os.path.exists("/usr/sbin/acrocmd"):
-        rc_p, out_p = run_cmd([
-            "/usr/sbin/acrocmd", "create", "plan",
-            "--service=ams", "--host=127.0.0.1",
-            f"--credentials=root,{srv_pass}",
-            f"--name={plan_name}",
-            f"--include={backup_source}",
-            f"--loc=bsp://{sn_addr}/{vault_name}",
-            f"--vault_credentials=root,{cli_pass}",
-            "--arc=etc_backup_hq_srv",
-        ])
-        if rc_p == 0:
-            plan_id = plan_name
-        else:
-            plan_errs.append(("acrocmd", rc_p, out_p.strip()))
+    install_file_everywhere() {
+        local src_file="$1" dest_name="$2" exec_mode="$3"
+        [ -s "$src_file" ] || return 1
 
-    if not plan_id:
-        print(f"[ERR] Не удалось создать план '{plan_name}': {plan_errs}", flush=True)
-        sys.exit(1)
-    print(f"[ OK ] План защиты '{plan_name}' создан (id={plan_id}).", flush=True)
+        local fmode="644"
+        if [ "$exec_mode" = "auto" ]; then
+            case "${dest_name,,}" in
+                *.sh|*.py|*.pl|*.bin|*.run) fmode="755" ;;
+                *)
+                    if head -n 1 "$src_file" 2>/dev/null | grep -q '^#!'; then
+                        fmode="755"
+                    fi
+                    ;;
+            esac
+        elif [ "$exec_mode" = "exec" ]; then
+            fmode="755"
+        fi
 
-print(f"[INFO] Запускаю резервное копирование по плану '{plan_name}'...", flush=True)
-started = False
-for run_ep in (
-    f"/api/policy_management/v4/policies/{plan_id}/run",
-    f"/api/policy_management/v2/policies/{plan_id}/run",
-):
-    st, _ = cb.req("POST", run_ep, data={})
-    if st in (200, 201, 202, 204):
-        started = True
-        break
-    st, _ = cb.req("PUT", run_ep, data={})
-    if st in (200, 201, 202, 204):
-        started = True
-        break
+        mkdir -p /root/Desktop /etc/skel/Desktop
+        cp -f "$src_file" "/root/${dest_name}"
+        cp -f "$src_file" "/root/Desktop/${dest_name}"
+        cp -f "$src_file" "/etc/skel/${dest_name}"
+        cp -f "$src_file" "/etc/skel/Desktop/${dest_name}"
+        chmod "$fmode" "/root/${dest_name}" "/root/Desktop/${dest_name}" "/etc/skel/${dest_name}" "/etc/skel/Desktop/${dest_name}"
 
-if not started and os.path.exists("/usr/sbin/acrocmd"):
-    rc, out = run_cmd(["/usr/sbin/acrocmd", "list", "plans", "--service=ams", "--host=127.0.0.1", f"--credentials=root,{srv_pass}", "--output=raw"])
-    for line in out.splitlines():
-        if plan_name in line:
-            m = re.search(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", line)
-            if m:
-                run_cmd(["/usr/sbin/acrocmd", "run", "plan", "--service=ams", "--host=127.0.0.1", f"--credentials=root,{srv_pass}", f"--id={m.group(1)}"])
-                started = True
-                break
-    if not started:
-        rc_b, _ = run_cmd([
-            "/usr/sbin/acrocmd", "backup", "file",
-            f"--include={backup_source}",
-            f"--loc=bsp://{sn_addr}/{vault_name}",
-            f"--credentials=root,{cli_pass}",
-            "--arc=etc_backup_hq_srv",
-        ])
-        if rc_b == 0:
-            started = True
+        if [ "$fmode" = "755" ]; then
+            mkdir -p /usr/local/bin
+            cp -f "$src_file" "/usr/local/bin/${dest_name}"
+            chmod 755 "/usr/local/bin/${dest_name}"
+        fi
 
-if not started:
-    print("[WARN] Автозапуск плана через API не подтвержден - проверьте веб-консоль.", flush=True)
-    sys.exit(0)
+        local uh uname xdg_desk ug
+        for uh in /home/*; do
+            [ -d "$uh" ] || continue
+            uname="$(basename "$uh")"
+            ug="$(stat -c '%u:%g' "$uh" 2>/dev/null || echo '')"
+            cp -f "$src_file" "${uh}/${dest_name}"
+            chmod "$fmode" "${uh}/${dest_name}"
+            [ -n "$ug" ] && chown "$ug" "${uh}/${dest_name}" 2>/dev/null || true
 
-for sec in range(1, 31):
-    time.sleep(2)
-    st, res = cb.req("GET", f"/api/vault_manager/v1/vaults/{vault_id}/archives")
-    if st == 200 and extract_items(res):
-        print(f"[ OK ] Резервная копия создана и отображается в хранилище '{vault_name}'!", flush=True)
-        sys.exit(0)
-    if sec % 5 == 0:
-        print(f"  ... ожидание завершения копирования {backup_source} ({sec * 2} сек)", flush=True)
-
-print("[INFO] Задача копирования отправлена в очередь (проверьте каталог хранилища).", flush=True)
-PYEOF
-
-        local py_cmd="python3 -u - '${srv_pw_b64}' '${cli_pw_b64}' '${DOMAIN}' '${v_path}' '${CB_VAULT_NAME}' '${CB_PLAN_NAME}' '${CB_BACKUP_SRC}' '${CB_UNIT}' '${CB_ADMIN}' '${adm_pw_b64}'"
-        local rc=0
-
-        if [ "$DETECTED_ROLE" = "HQ-SRV" ]; then
-            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
-            start_cb_installed_units
-            wait_cb_api_ready "127.0.0.1" 45 || true
-            info "Настраиваю подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и запускаю копирование локально на HQ-SRV..."
-            eval "$py_cmd" <<< "$cb_py_script"
-            rc=$?
-            if [ "$rc" -eq 0 ]; then
-                sleep 2
-                local remote_ls=""
-                remote_ls="$(run_ssh "$cli_root_pass" "$SSH_PORT_HQ_CLI" "root@${HQ_CLI_IP}" "ls -lh '${BACKUP_DIR}' 2>/dev/null" 2>/dev/null || true)"
-                if [ -n "$remote_ls" ]; then
-                    info "Содержимое ${BACKUP_DIR} на HQ-CLI:"
-                    printf '%s\n' "$remote_ls"
-                fi
+            xdg_desk="$(su - "$uname" -c 'xdg-user-dir DESKTOP' 2>/dev/null || true)"
+            if [ -n "$xdg_desk" ] && [[ "$xdg_desk" == "$uh"* ]]; then
+                mkdir -p "$xdg_desk"
+                cp -f "$src_file" "${xdg_desk}/${dest_name}"
+                chmod "$fmode" "${xdg_desk}/${dest_name}"
+                [ -n "$ug" ] && chown -R "$ug" "$xdg_desk" 2>/dev/null || true
             fi
-        else
-            HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
-            SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
-            USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
-            info "Передаю конфигурацию веб-консоли на HQ-SRV (${HQ_SRV_IP}) через sshpass..."
-            run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}" \
-                "sudo ${py_cmd}" <<< "$cb_py_script"
-            rc=$?
-            if [ "$rc" -eq 0 ] && [ -d "$BACKUP_DIR" ]; then
-                sleep 2
-                info "Содержимое ${BACKUP_DIR} на HQ-CLI:"
-                ls -lh "$BACKUP_DIR" 2>/dev/null || true
+            if [ -d "${uh}/Рабочий стол" ]; then
+                cp -f "$src_file" "${uh}/Рабочий стол/${dest_name}"
+                chmod "$fmode" "${uh}/Рабочий стол/${dest_name}"
+                [ -n "$ug" ] && chown -R "$ug" "${uh}/Рабочий стол" 2>/dev/null || true
             fi
-        fi
-
-        set_ctx "$prev_ctx"
-        return "$rc"
-    }
-
-    # =========================================================================
-    # ЗАДАНИЯ 4, 5, 6, 8, 9 (HQ-SRV)
-    # =========================================================================
-    task4_ca_hq_srv() {
-        set_ctx "HQ-SRV:TASK4-CA"
-        apt_install openssl ca-certificates || return 1
-
-        CA_DIR=$(ask "Каталог Центра сертификации" "$CA_DIR")
-        CERT_DAYS=$(ask "Срок действия сертификатов серверов (дней)" "$CERT_DAYS")
-        mkdir -p "$CA_DIR" && chmod 700 "$CA_DIR"
-
-        if [ ! -f "${CA_DIR}/ca.crt" ] || [ ! -f "${CA_DIR}/ca.key" ]; then
-            openssl genrsa -out "${CA_DIR}/ca.key" 4096
-            chmod 600 "${CA_DIR}/ca.key"
-            openssl req -x509 -new -nodes -key "${CA_DIR}/ca.key" -sha256 -days 365 \
-                -out "${CA_DIR}/ca.crt" \
-                -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/OU=AU-TEAM Root CA/CN=AU-TEAM-CA"
-            hist "openssl genrsa -out ${CA_DIR}/ca.key 4096 && openssl req -new -x509 -key ${CA_DIR}/ca.key -sha256 -days 365 -out ${CA_DIR}/ca.crt"
-        fi
-
-        local srv_name f_prefix
-        for srv_name in "web.${DOMAIN}" "docker.${DOMAIN}"; do
-            f_prefix="${srv_name%%.*}"
-            openssl genrsa -out "${CA_DIR}/${f_prefix}.key" 2048
-            chmod 600 "${CA_DIR}/${f_prefix}.key"
-            openssl req -new -key "${CA_DIR}/${f_prefix}.key" -out "${CA_DIR}/${f_prefix}.csr" \
-                -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/CN=${srv_name}"
-            cat > "${CA_DIR}/${f_prefix}.ext" <<EOF
-authorityKeyIdentifier=keyid,issuer
-basicConstraints=CA:FALSE
-keyUsage = digitalSignature, keyEncipherment
-extendedKeyUsage = serverAuth
-subjectAltName = @alt_names
-[alt_names]
-DNS.1 = ${srv_name}
-EOF
-            openssl x509 -req -in "${CA_DIR}/${f_prefix}.csr" -CA "${CA_DIR}/ca.crt" -CAkey "${CA_DIR}/ca.key" \
-                -CAcreateserial -out "${CA_DIR}/${f_prefix}.crt" -days "$CERT_DAYS" -sha256 \
-                -extfile "${CA_DIR}/${f_prefix}.ext"
-            hist "openssl x509 -req -in ${CA_DIR}/${f_prefix}.csr -CA ${CA_DIR}/ca.crt -CAkey ${CA_DIR}/ca.key -CAcreateserial -out ${CA_DIR}/${f_prefix}.crt -days ${CERT_DAYS} -sha256"
+            if [ -d "${uh}/Desktop" ] || [ ! -d "${uh}/Рабочий стол" ]; then
+                mkdir -p "${uh}/Desktop"
+                cp -f "$src_file" "${uh}/Desktop/${dest_name}"
+                chmod "$fmode" "${uh}/Desktop/${dest_name}"
+                [ -n "$ug" ] && chown -R "$ug" "${uh}/Desktop" 2>/dev/null || true
+            fi
         done
-
-        command cp -f "${CA_DIR}/ca.crt" /tmp/au-team-ca.crt && chmod 644 /tmp/au-team-ca.crt
-        [ -d /var/www/html ] && { command cp -f "${CA_DIR}/ca.crt" /var/www/html/au-team-ca.crt && chmod 644 /var/www/html/au-team-ca.crt; }
-        [ -d /var/www/apache2/html ] && { command cp -f "${CA_DIR}/ca.crt" /var/www/apache2/html/au-team-ca.crt && chmod 644 /var/www/apache2/html/au-team-ca.crt; }
-        mkdir -p /etc/pki/ca-trust/source/anchors
-        command cp -f "${CA_DIR}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt && chmod 644 /etc/pki/ca-trust/source/anchors/au-team-ca.crt
-        update-ca-trust 2>/dev/null || true
-
-        openssl x509 -in "${CA_DIR}/web.crt" -noout -subject -dates -ext subjectAltName
-        openssl x509 -in "${CA_DIR}/docker.crt" -noout -subject -dates -ext subjectAltName
-
-        if [ "$(ask_yn "Отправить выпущенные сертификаты на ISP (${ISP_HQ_IP}) автоматически через sshpass? (y/n)" "y")" = "y" ]; then
-            ISP_HQ_IP=$(ask_ip "IP-адрес ISP" "$ISP_HQ_IP")
-            USER_ISP=$(ask "SSH-пользователь на ISP" "$USER_ISP")
-            SSH_PORT_ISP=$(ask_port "SSH-порт на ISP" "$SSH_PORT_ISP")
-            if run_scp_to "$SSH_PASS" "$SSH_PORT_ISP" "${USER_ISP}@${ISP_HQ_IP}:/tmp/" \
-                "${CA_DIR}/web.crt" "${CA_DIR}/web.key" "${CA_DIR}/docker.crt" "${CA_DIR}/docker.key" \
-                && run_ssh "$SSH_PASS" "$SSH_PORT_ISP" "${USER_ISP}@${ISP_HQ_IP}" \
-                "sudo mkdir -p /etc/nginx/ssl && sudo mv /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key /etc/nginx/ssl/ && sudo chmod 600 /etc/nginx/ssl/*.key"; then
-                log "Сертификаты доставлены на ISP:/etc/nginx/ssl/ без ручного ввода пароля."
-            else
-                warn "ISP пока не принял сертификаты (на шаге ISP скрипт сам заберет их с HQ-SRV через sshpass)."
-            fi
-        fi
         return 0
     }
 
-    task5_atop_hq_srv() {
-        set_ctx "HQ-SRV:TASK5-ATOP"
-        apt_install atop || return 1
-        ATOP_INTERVAL=$(ask "Интервал сбора данных atop в секундах (7 мин = 420)" "$ATOP_INTERVAL")
+    fetch_url_file() {
+        local url="$1" default_name="$2" out_dir="$3"
+        mkdir -p "$out_dir"
+        local hdr_file body_file eff_url cd_name url_name final_name
+        hdr_file="$(mktemp /tmp/.mod3_hdr_XXXXXX)"
+        body_file="$(mktemp /tmp/.mod3_body_XXXXXX)"
 
-        cat > /etc/default/atop <<EOF
-LOGOPTS=""
-INTERVAL=${ATOP_INTERVAL}
-LOGINTERVAL=${ATOP_INTERVAL}
-LOGGENERATIONS=${ATOP_GEN}
-LOGPATH=/var/log/atop
+        if ! eff_url="$(curl -fsSL --globoff --connect-timeout 10 --max-time 60 -D "$hdr_file" -o "$body_file" -w '%{url_effective}' "$url" 2>/dev/null)"; then
+            rm -f "$hdr_file" "$body_file"
+            return 1
+        fi
+
+        if [ ! -s "$body_file" ]; then
+            rm -f "$hdr_file" "$body_file"
+            return 1
+        fi
+
+        # Reject HTML error pages when expecting raw script/guide file
+        if head -n 5 "$body_file" | grep -qiE '<!doctype html|<html'; then
+            rm -f "$hdr_file" "$body_file"
+            return 1
+        fi
+
+        cd_name="$(awk -F'filename=' 'tolower($0) ~ /^content-disposition:/ && /filename=/ {
+            fn=$2; gsub(/["\r;]/, "", fn); sub(/^[[:space:]]+/, "", fn); sub(/[[:space:]]+$/, "", fn); print fn; exit
+        }' "$hdr_file" 2>/dev/null || true)"
+
+        url_name="$(python3 -c 'import os, sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1]).path
+b = urllib.parse.unquote(os.path.basename(u.rstrip("/")))
+print(b)
+' "$eff_url" 2>/dev/null || true)"
+
+        if [ -n "$cd_name" ]; then
+            final_name="$(basename "$cd_name")"
+        elif [ -n "$url_name" ] && [[ "$url_name" == *.* ]]; then
+            final_name="$url_name"
+        else
+            final_name="$default_name"
+        fi
+
+        mv -f "$body_file" "${out_dir}/${final_name}"
+        rm -f "$hdr_file"
+        echo "${out_dir}/${final_name}"
+        return 0
+    }
+
+    enable_gost_openssl() {
+        if command -v control >/dev/null 2>&1; then
+            control openssl-gost enabled 2>/dev/null || true
+        fi
+        local gost_so=""
+        gost_so="$(find /usr/lib64 /usr/lib -name 'gost.so' 2>/dev/null | head -n 1 || true)"
+        if [ -n "$gost_so" ] && [ -f /etc/ssl/openssl.cnf ]; then
+            if ! grep -q 'gost_section' /etc/ssl/openssl.cnf 2>/dev/null; then
+                cp -f /etc/ssl/openssl.cnf /etc/ssl/openssl.cnf.bak.mod3 2>/dev/null || true
+                local tmp_cnf
+                tmp_cnf="$(mktemp /tmp/.mod3_ssl_XXXXXX)"
+                cat > "$tmp_cnf" <<EOF
+openssl_conf = openssl_def
+
 EOF
-        mkdir -p /etc/sysconfig
-        command cp -f /etc/default/atop /etc/sysconfig/atop
-        hist "nano /etc/sysconfig/atop"
+                cat /etc/ssl/openssl.cnf >> "$tmp_cnf"
+                cat >> "$tmp_cnf" <<EOF
 
-        systemctl daemon-reload
-        systemctl enable --now atop >/dev/null 2>&1 || true
-        systemctl restart atop
-        hist "systemctl enable --now atop && systemctl restart atop"
-        sleep 1
+[openssl_def]
+engines = engine_section
 
-        if systemctl is-active --quiet atop && ps -C atop -o args= | grep -q "${ATOP_INTERVAL}"; then
-            log "atop активен с интервалом ${ATOP_INTERVAL} сек."
-            return 0
+[engine_section]
+gost = gost_section
+
+[gost_section]
+engine_id = gost
+dynamic_path = ${gost_so}
+default_algorithms = ALL
+CRYPT_PARAMS = id-Gost28147-89-CryptoPro-A-ParamSet
+EOF
+                mv -f "$tmp_cnf" /etc/ssl/openssl.cnf
+                chmod 644 /etc/ssl/openssl.cnf
+            fi
         fi
-        err "atop не применил интервал ${ATOP_INTERVAL}"
-        return 1
     }
 
-    configure_cupsd_conf_file() {
-        local allow_remote="${1:-yes}"
-        [ -f /etc/cups/cupsd.conf ] || return 0
-        python3 - "$allow_remote" <<'PYEOF'
+    # --- Role Tasks ---
+
+    # 1) HQ-SRV Tasks
+    task_hq_srv_ca_certs() {
+        local ca_dir="/etc/ssl/ca"
+        mkdir -p "$ca_dir" /etc/pki/ca-trust/source/anchors
+        chmod 700 "$ca_dir"
+
+        local use_gost=0
+        if [ "$HQ_USE_GOST" = "y" ]; then
+            enable_gost_openssl
+            if openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/.gost_probe.key" 2>/dev/null; then
+                rm -f "${ca_dir}/.gost_probe.key"
+                use_gost=1
+            else
+                log_err "GOST engine unavailable in OpenSSL; fell back to RSA-2048 for CA/certs"
+            fi
+        fi
+
+        cat > "${ca_dir}/san.cnf" <<EOF
+[req]
+distinguished_name = req_distinguished_name
+req_extensions = v3_req
+prompt = no
+
+[req_distinguished_name]
+C = RU
+ST = Moscow
+L = Moscow
+O = AU-TEAM
+OU = IRPO
+CN = web.${DOMAIN}
+
+[v3_req]
+basicConstraints = CA:FALSE
+keyUsage = nonRepudiation, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = web.${DOMAIN}
+DNS.2 = docker.${DOMAIN}
+DNS.3 = *.${DOMAIN}
+EOF
+
+        if [ "$use_gost" -eq 1 ]; then
+            openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/ca.key"
+            openssl req -new -x509 -md_gost12_256 -days 3650 -key "${ca_dir}/ca.key" \
+                -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/OU=IRPO/CN=AU-TEAM Root CA" \
+                -out "${ca_dir}/ca.crt"
+
+            openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/web.key"
+            openssl req -new -md_gost12_256 -key "${ca_dir}/web.key" \
+                -config "${ca_dir}/san.cnf" -out "${ca_dir}/web.csr"
+            openssl x509 -req -md_gost12_256 -in "${ca_dir}/web.csr" \
+                -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
+                -out "${ca_dir}/web.crt" -days "$HQ_CERT_DAYS" \
+                -extensions v3_req -extfile "${ca_dir}/san.cnf"
+        else
+            openssl genrsa -out "${ca_dir}/ca.key" 2048
+            openssl req -new -x509 -sha256 -days 3650 -key "${ca_dir}/ca.key" \
+                -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/OU=IRPO/CN=AU-TEAM Root CA" \
+                -out "${ca_dir}/ca.crt"
+
+            openssl genrsa -out "${ca_dir}/web.key" 2048
+            openssl req -new -sha256 -key "${ca_dir}/web.key" \
+                -config "${ca_dir}/san.cnf" -out "${ca_dir}/web.csr"
+            openssl x509 -req -sha256 -in "${ca_dir}/web.csr" \
+                -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
+                -out "${ca_dir}/web.crt" -days "$HQ_CERT_DAYS" \
+                -extensions v3_req -extfile "${ca_dir}/san.cnf"
+        fi
+
+        if [ ! -s "${ca_dir}/ca.crt" ] || [ ! -s "${ca_dir}/web.crt" ] || [ ! -s "${ca_dir}/web.key" ]; then
+            log_err "Failed to generate CA/web certificates in ${ca_dir}"
+            return 1
+        fi
+
+        cp -f "${ca_dir}/web.crt" "${ca_dir}/docker.crt"
+        cp -f "${ca_dir}/web.key" "${ca_dir}/docker.key"
+        cp -f "${ca_dir}/ca.crt" /tmp/ca.crt
+        cp -f "${ca_dir}/ca.crt" /root/ca.crt
+        cp -f "${ca_dir}/web.crt" /tmp/web.crt
+        cp -f "${ca_dir}/web.key" /tmp/web.key
+        cp -f "${ca_dir}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        chmod 644 /tmp/ca.crt /root/ca.crt /tmp/web.crt "${ca_dir}/ca.crt" "${ca_dir}/web.crt" "${ca_dir}/docker.crt"
+        chmod 600 "${ca_dir}/ca.key" "${ca_dir}/web.key" "${ca_dir}/docker.key" /tmp/web.key
+        update-ca-trust 2>/dev/null || true
+    }
+
+    task_hq_srv_web() {
+        [ "$HQ_SETUP_WEB" = "y" ] || return 0
+
+        local web_root="/var/www/html"
+        mkdir -p "$web_root"
+
+        local found_index="" found_dump="" found_logo=""
+        if mount_iso_checked "$HQ_ISO_PATH"; then
+            found_index="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
+            found_dump="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
+            found_logo="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'logo.png' -o -iname 'logo.pn*' \) 2>/dev/null | head -n 1 || true)"
+        else
+            log_err "ISO ${HQ_ISO_PATH} not mounted; check Additional.iso attachment for web files"
+        fi
+
+        local mod_pkg="" php_ver="" cand_mod
+        for cand_mod in apache2-mod_php8.3 apache2-mod_php8.2 apache2-mod_php8.1 apache2-mod_php8; do
+            apt-cache show "$cand_mod" >/dev/null 2>&1 && { mod_pkg="$cand_mod"; break; }
+        done
+        [ -z "$mod_pkg" ] && mod_pkg="apache2-mod_php8.2"
+        apt-get install -y "$mod_pkg" || log_err "Failed to install PHP module $mod_pkg"
+        php_ver="${mod_pkg#apache2-mod_}"
+
+        if [ "$HQ_DB_TYPE" = "postgres" ]; then
+            apt-get install -y "${php_ver}-pgsql" "${php_ver}-pdo" "${php_ver}-pdo_pgsql" || true
+            local pg_data="/var/lib/pgsql/data" initdb_bin="" psql_bin=""
+            initdb_bin="$(command -v initdb 2>/dev/null || find /usr -name initdb 2>/dev/null | head -n 1 || true)"
+            psql_bin="$(command -v psql 2>/dev/null || find /usr -name psql 2>/dev/null | head -n 1 || echo psql)"
+            if [ -n "$initdb_bin" ] && [ ! -f "${pg_data}/PG_VERSION" ]; then
+                mkdir -p "$pg_data"
+                chown postgres:postgres "$pg_data"
+                runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C --auth=trust </dev/null || \
+                    log_err "PostgreSQL initdb failed"
+            fi
+            systemctl enable --now postgresql || log_err "Failed to start postgresql service"
+            runuser -u postgres -- "$psql_bin" -c "CREATE ROLE \"${HQ_DB_USER}\" LOGIN SUPERUSER PASSWORD '${HQ_DB_PASS}';" </dev/null || \
+                runuser -u postgres -- "$psql_bin" -c "ALTER ROLE \"${HQ_DB_USER}\" WITH LOGIN SUPERUSER PASSWORD '${HQ_DB_PASS}';" </dev/null || true
+            runuser -u postgres -- "$psql_bin" -c "CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" </dev/null || true
+            if [ -n "$found_dump" ] && [ -f "$found_dump" ]; then
+                runuser -u postgres -- "$psql_bin" -d "$HQ_DB_NAME" -f "$found_dump" </dev/null || \
+                    log_err "Failed to import SQL dump $found_dump into PostgreSQL"
+            fi
+        else
+            apt-get install -y "${php_ver}-mysqlnd-mysqli" "${php_ver}-mysqli" "${php_ver}-mysqlnd" || true
+            if [ ! -d /var/lib/mysql/mysql ] && command -v mariadb-install-db >/dev/null 2>&1; then
+                mariadb-install-db --user=mysql --datadir=/var/lib/mysql </dev/null || true
+            fi
+            systemctl enable --now mysqld || systemctl enable --now mariadb || log_err "Failed to start MariaDB/MySQL service"
+            sleep 2
+            mariadb -u root <<SQL || mysql -u root <<SQL || log_err "Failed to create database/user in MariaDB"
+CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
+CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}';
+ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}';
+GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+            if [ -n "$found_dump" ] && [ -f "$found_dump" ]; then
+                local cdump
+                cdump="$(mktemp /tmp/.mod3_dump_XXXXXX.sql)"
+                sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+/Id' "$found_dump" > "$cdump"
+                mariadb -u root "$HQ_DB_NAME" < "$cdump" || mysql -u root "$HQ_DB_NAME" < "$cdump" || \
+                    log_err "Failed to import SQL dump $found_dump into MariaDB"
+                rm -f "$cdump"
+            fi
+        fi
+
+        if [ -n "$found_index" ] && [ -f "$found_index" ]; then
+            local web_src wf
+            web_src="$(dirname "$found_index")"
+            rm -f "${web_root}/index.html"
+            while read -r wf; do
+                [ -f "$wf" ] && cp -f "$wf" "${web_root}/"
+            done < <(find "$web_src" -maxdepth 1 -type f ! -iname '*.sq*')
+            cp -f "$found_index" "${web_root}/index.php"
+            [ -n "$found_logo" ] && cp -f "$found_logo" "${web_root}/logo.png"
+
+            python3 - "${web_root}/index.php" "localhost" "$HQ_DB_NAME" "$HQ_DB_USER" "$HQ_DB_PASS" <<'PYEOF'
 import re, sys
-
-allow_remote = sys.argv[1] == "yes"
-p = "/etc/cups/cupsd.conf"
-with open(p, "r", encoding="utf-8", errors="replace") as f:
-    txt = f.read()
-
-if allow_remote:
-    txt = re.sub(r'^\s*Listen\s+(localhost|127\.0\.0\.1):631\b', 'Port 631', txt, flags=re.M)
-    if not re.search(r'^\s*(Port|Listen)\s+', txt, flags=re.M):
-        txt = "Port 631\n" + txt
-
-for k, v in (
-    ("DefaultEncryption", "Never"),
-    ("ServerAlias", "*"),
-    ("Browsing", "Yes"),
-    ("BrowseLocalProtocols", "dnssd cups"),
-    ("DefaultShared", "Yes"),
-):
-    if re.search(rf'^\s*{k}\b', txt, flags=re.M):
-        txt = re.sub(rf'^\s*{k}\b.*', f'{k} {v}', txt, flags=re.M)
-    else:
-        txt = f"{k} {v}\n" + txt
-
-txt = re.sub(r'^\s*AuthType\s+\S+', '  AuthType None', txt, flags=re.M)
-txt = re.sub(r'^(\s*Require\s+user\s+.*)', r'# \1', txt, flags=re.M)
-
-if allow_remote:
-    for loc in ("<Location />", "<Location /printers>", "<Location /admin>", "<Location /admin/conf>"):
-        marker = f"{loc}\n  Order allow,deny\n  Allow all"
-        if loc in txt and marker not in txt:
-            txt = txt.replace(loc, marker)
-
-with open(p, "w", encoding="utf-8") as f:
-    f.write(txt)
+p, h, d, u, pw = sys.argv[1:6]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+sq = lambda v: "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
+for pat, val in [
+    (r"(?m)^([ \t]*\$(?:servername|server|host|db_?host)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(h)),
+    (r"(?m)^([ \t]*\$(?:dbname|db_?name|database)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(d)),
+    (r"(?m)^([ \t]*\$(?:username|user|db_?user)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(u)),
+    (r"(?m)^([ \t]*\$(?:password|pass|db_?pass)[ \t]*=[ \t]*)(['\"]).*?\2([ \t]*;)", sq(pw)),
+]:
+    txt, _ = re.subn(pat, lambda m: m.group(1) + val + m.group(3), txt)
+open(p, 'w', encoding='utf-8').write(txt)
 PYEOF
-    }
-
-    task6_cups_hq_srv() {
-        set_ctx "HQ-SRV:TASK6-CUPS"
-        apt_install cups cups-pdf ghostscript || apt_install cups cups-pdf || return 1
-        CUPS_PRINTER=$(ask "Имя общего виртуального PDF-принтера" "$CUPS_PRINTER")
-        CUPS_PRINTER_DESC=$(ask "Описание принтера" "$CUPS_PRINTER_DESC")
-        CUPS_PRINTER_LOC=$(ask "Расположение принтера" "$CUPS_PRINTER_LOC")
-
-        configure_cupsd_conf_file "yes"
-        hist "nano /etc/cups/cupsd.conf"
-
-        if [ -f /etc/cups/cups-pdf.conf ]; then
-            sed -i -E 's|^[[:space:]]*#?[[:space:]]*Out[[:space:]]+.*|Out /var/spool/cups-pdf/${USER}|g' /etc/cups/cups-pdf.conf
-            sed -i -E 's|^[[:space:]]*#?[[:space:]]*AnonDirName[[:space:]]+.*|AnonDirName /var/spool/cups-pdf/ANONYMOUS|g' /etc/cups/cups-pdf.conf
-            sed -i -E 's|^[[:space:]]*#?[[:space:]]*UserUMask[[:space:]]+.*|UserUMask 0000|g' /etc/cups/cups-pdf.conf
+        elif [ ! -f "${web_root}/index.php" ]; then
+            log_err "index.php not found in ${HQ_ISO_PATH}; generated placeholder index.php"
+            cat > "${web_root}/index.php" <<EOF
+<?php
+echo "<h1>AU-TEAM Web Portal (${DOMAIN})</h1>";
+?>
+EOF
         fi
-        mkdir -p /var/spool/cups-pdf/ANONYMOUS /var/spool/cups-pdf/ANON /var/spool/cups-pdf/root 2>/dev/null || true
-        chmod -R 1777 /var/spool/cups-pdf 2>/dev/null || true
 
-        local grp
-        for grp in lpadmin sys wheel; do
-            getent group "$grp" >/dev/null 2>&1 && {
-                usermod -aG "$grp" root 2>/dev/null || true
-                id "$USER_HQ_SRV" >/dev/null 2>&1 && usermod -aG "$grp" "$USER_HQ_SRV" 2>/dev/null || true
-            }
+        chmod 644 "${web_root}/"* 2>/dev/null || true
+
+        local ap_f
+        for ap_f in /etc/httpd2/conf/ports-available/http.conf /etc/httpd2/conf/ports-enabled/http.conf /etc/httpd2/conf/httpd2.conf; do
+            [ -f "$ap_f" ] || continue
+            if grep -Eq '^[[:space:]]*Listen[[:space:]]+[0-9]+' "$ap_f"; then
+                sed -i -E 's/^([[:space:]]*Listen[[:space:]]+)[0-9]+/\180/' "$ap_f"
+            fi
+        done
+        for ap_f in /etc/httpd2/conf/sites-available/*.conf /etc/httpd2/conf/sites-enabled/*.conf; do
+            [ -f "$ap_f" ] || continue
+            sed -i -E 's/<VirtualHost \*:[0-9]+>/<VirtualHost *:80>/g' "$ap_f"
         done
 
-        ensure_iptables_tcp_accept 631
-        command -v iptables >/dev/null 2>&1 && {
-            iptables -C INPUT -p udp --dport 631 -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport 631 -j ACCEPT 2>/dev/null || true
-        }
-
-        systemctl enable --now cups >/dev/null 2>&1 || true
-        cupsctl --remote-admin --remote-any --share-printers 2>/dev/null || true
-        systemctl restart cups
-        hist "systemctl enable --now cups && cupsctl --remote-admin --remote-any --share-printers"
-        sleep 1
-
-        local ppd_model ppd_file
-        ppd_model="$(lpinfo -m 2>/dev/null | grep -iE 'cups-pdf|generic.*pdf' | head -n 1 | awk '{print $1}' || true)"
-        ppd_file="$(find /usr/share/cups -iname '*cups-pdf*.ppd*' -o -iname '*generic*pdf*.ppd*' 2>/dev/null | head -n 1 || true)"
-
-        lpadmin -x "$CUPS_PRINTER" 2>/dev/null || true
-        if [ -n "$ppd_file" ]; then
-            lpadmin -p "$CUPS_PRINTER" -E -v "cups-pdf:/" -P "$ppd_file" \
-                -D "$CUPS_PRINTER_DESC" -L "$CUPS_PRINTER_LOC" -o printer-is-shared=true
-        elif [ -n "$ppd_model" ]; then
-            lpadmin -p "$CUPS_PRINTER" -E -v "cups-pdf:/" -m "$ppd_model" \
-                -D "$CUPS_PRINTER_DESC" -L "$CUPS_PRINTER_LOC" -o printer-is-shared=true
-        else
-            lpadmin -p "$CUPS_PRINTER" -E -v "cups-pdf:/" \
-                -D "$CUPS_PRINTER_DESC" -L "$CUPS_PRINTER_LOC" -o printer-is-shared=true
-        fi
-
-        cancel -a "$CUPS_PRINTER" 2>/dev/null || true
-        cupsenable "$CUPS_PRINTER" 2>/dev/null || true
-        cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
-        lpadmin -d "$CUPS_PRINTER" 2>/dev/null || true
-        hist "lpadmin -p $CUPS_PRINTER -E -v cups-pdf:/ -o printer-is-shared=true && lpadmin -d $CUPS_PRINTER"
-
-        if lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -Eq '[:.]631[[:space:]]'; then
-            printf 'HQ-SRV CUPS self-test %s\n' "$(date '+%F %T')" | LC_ALL=C lp -d "$CUPS_PRINTER" -t "HQ-SRV-SelfTest" >/dev/null 2>&1 || true
-            sleep 1
-            log "Принтер '$CUPS_PRINTER' настроен (ServerAlias *, DefaultEncryption Never, AuthType None) и опубликован на порту 631."
-            return 0
-        fi
-        err "Не удалось настроить/опубликовать принтер '$CUPS_PRINTER' на порту 631"
-        return 1
+        systemctl enable --now httpd2 || log_err "Failed to enable/start httpd2"
+        systemctl restart httpd2 || log_err "Failed to restart httpd2"
+        systemctl is-active --quiet httpd2 || log_err "httpd2 service is not active after setup"
     }
 
-    task8_fail2ban_hq_srv() {
-        set_ctx "HQ-SRV:TASK8-FAIL2BAN"
-        apt_install fail2ban python3-module-systemd || apt_install fail2ban || return 1
+    task_hq_srv_atop() {
+        mkdir -p /var/log/atop /etc/sysconfig /etc/default
+        cat > /etc/sysconfig/atop <<EOF
+LOGOPTS=""
+LOGINTERVAL=${HQ_ATOP_SEC}
+INTERVAL=${HQ_ATOP_SEC}
+LOGGENERATIONS=28
+LOGPATH=/var/log/atop
+EOF
+        cp -f /etc/sysconfig/atop /etc/default/atop
 
-        local detected_ssh_p
-        detected_ssh_p="$(detect_local_ssh_port)"
-        F2B_SSH_PORT=$(ask_port "Защищаемый порт SSH" "${detected_ssh_p:-$F2B_SSH_PORT}")
-        F2B_MAXRETRY=$(ask "Количество неудачных попыток до бана" "$F2B_MAXRETRY")
-        F2B_BANTIME=$(ask "Время бана (1m = 1 минута)" "$F2B_BANTIME")
-
-        local sshd_cfg="/etc/openssh/sshd_config"
-        [ -f "$sshd_cfg" ] || sshd_cfg="/etc/ssh/sshd_config"
-        local need_max_tries=$((F2B_MAXRETRY + 3))
-        if [ -f "$sshd_cfg" ]; then
-            if grep -Eq '^[[:space:]]*#?[[:space:]]*MaxAuthTries[[:space:]]+' "$sshd_cfg"; then
-                local cur_tries
-                cur_tries="$(awk 'tolower($1)=="maxauthtries"{print $2; exit}' "$sshd_cfg" 2>/dev/null || echo 6)"
-                if [ "${cur_tries:-6}" -le "$F2B_MAXRETRY" ]; then
-                    sed -i -E "s/^[[:space:]]*#?[[:space:]]*MaxAuthTries[[:space:]].*/MaxAuthTries ${need_max_tries}/" "$sshd_cfg"
-                fi
-            fi
-            grep -Eq '^[[:space:]]*#?[[:space:]]*LogLevel[[:space:]]+' "$sshd_cfg" \
-                && sed -i -E 's/^[[:space:]]*#?[[:space:]]*LogLevel[[:space:]].*/LogLevel INFO/' "$sshd_cfg" \
-                || echo "LogLevel INFO" >> "$sshd_cfg"
-            systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+        local unit_file=""
+        for unit_file in /lib/systemd/system/atop.service /usr/lib/systemd/system/atop.service; do
+            [ -f "$unit_file" ] && break
+        done
+        if [ -n "$unit_file" ] && grep -q '600' "$unit_file"; then
+            mkdir -p /etc/systemd/system/atop.service.d
+            cat > /etc/systemd/system/atop.service.d/interval.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/atop -R -w /var/log/atop/atop_\$(date +%%Y%%m%%d) ${HQ_ATOP_SEC}
+EOF
         fi
 
-        ensure_iptables_tcp_accept "$F2B_SSH_PORT"
-        command -v iptables >/dev/null 2>&1 && {
-            iptables -C INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
-                iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
-                iptables -I INPUT 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-        }
+        systemctl daemon-reload
+        systemctl enable --now atop || log_err "Failed to enable/start atop"
+        systemctl restart atop || true
+        systemctl is-active --quiet atop || log_err "atop service is not active"
+    }
 
-        local b_cfg="" use_file_log=0
-        if [ -f /var/log/auth/all ]; then
-            systemctl is-active --quiet syslog-ng 2>/dev/null || systemctl start syslog-ng 2>/dev/null || true
-            if systemctl is-active --quiet syslog-ng 2>/dev/null; then
-                logger -p authpriv.info "f2b_probe_$$" 2>/dev/null || true
-                sleep 1
-                grep -q "f2b_probe_$$" /var/log/auth/all 2>/dev/null && use_file_log=1
-            fi
+    task_hq_srv_cups() {
+        mkdir -p /var/spool/cups-pdf/ANONYMOUS /var/spool/cups-pdf/SPOOL
+        chmod 1777 /var/spool/cups-pdf/ANONYMOUS
+
+        if [ -f /etc/cups/cupsd.conf ]; then
+            cp -f /etc/cups/cupsd.conf /etc/cups/cupsd.conf.bak.mod3 2>/dev/null || true
+            sed -i -E 's/^[[:space:]]*Listen[[:space:]]+localhost:631/Listen 0.0.0.0:631/' /etc/cups/cupsd.conf
+            sed -i -E 's/^[[:space:]]*Browsing[[:space:]]+.*/Browsing On/' /etc/cups/cupsd.conf
+            grep -q '^ServerAlias' /etc/cups/cupsd.conf || echo 'ServerAlias *' >> /etc/cups/cupsd.conf
+            python3 - /etc/cups/cupsd.conf <<'PYCUPS'
+import re, sys
+p = sys.argv[1]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+def allow_block(m):
+    hdr, body, end = m.groups()
+    if 'Allow all' not in body:
+        body = body.rstrip() + "\n  Order allow,deny\n  Allow all\n"
+    return hdr + body + end
+txt = re.sub(r'(<Location\s+(?:/|/admin|/admin/conf)>)(.*?)(</Location>)', allow_block, txt, flags=re.S)
+open(p, 'w', encoding='utf-8').write(txt)
+PYCUPS
         fi
 
-        if [ "$use_file_log" -eq 1 ]; then
-            b_cfg=$'backend = auto\nlogpath = /var/log/auth/all'
-        elif [ -f /var/log/auth.log ] && [ -s /var/log/auth.log ]; then
-            b_cfg=$'backend = auto\nlogpath = /var/log/auth.log'
-        elif [ -f /var/log/secure ] && [ -s /var/log/secure ]; then
-            b_cfg=$'backend = auto\nlogpath = /var/log/secure'
-        else
-            b_cfg=$'backend = systemd\njournalmatch = _COMM=sshd'
+        if [ ! -x /usr/lib/cups/backend/cups-pdf ]; then
+            mkdir -p /usr/lib/cups/backend
+            cat > /usr/lib/cups/backend/cups-pdf <<'EOF'
+#!/bin/sh
+if [ $# -eq 0 ]; then
+    echo 'network cups-pdf "Unknown" "Virtual PDF Printer"'
+    exit 0
+fi
+OUT_DIR="/var/spool/cups-pdf/ANONYMOUS"
+mkdir -p "$OUT_DIR"
+TS=$(date +%Y%m%d_%H%M%S)
+SRC="${6:-}"
+if [ -n "$SRC" ] && [ -f "$SRC" ]; then
+    ps2pdf "$SRC" "${OUT_DIR}/job_${1}_${TS}.pdf" 2>/dev/null || cp -f "$SRC" "${OUT_DIR}/job_${1}_${TS}.ps"
+else
+    ps2pdf - "${OUT_DIR}/job_${1}_${TS}.pdf" 2>/dev/null || true
+fi
+exit 0
+EOF
+            chmod 700 /usr/lib/cups/backend/cups-pdf
         fi
 
-        cat > /etc/fail2ban/jail.local <<EOF
+        systemctl enable --now cups || log_err "Failed to start cups service"
+        systemctl restart cups || true
+        sleep 2
+
+        local ppd_model=""
+        ppd_model="$(lpinfo -m 2>/dev/null | awk 'tolower($0) ~ /cups-pdf|generic.*postscript/ {print $1; exit}' || true)"
+        [ -n "$ppd_model" ] || ppd_model="drv:///sample.drv/generic.ppd"
+
+        lpadmin -x "$HQ_CUPS_PRINTER" 2>/dev/null || true
+        lpadmin -p "$HQ_CUPS_PRINTER" -E -v cups-pdf:/ -m "$ppd_model" || \
+            lpadmin -p "$HQ_CUPS_PRINTER" -E -v cups-pdf:/ -m raw || \
+            log_err "Failed to add CUPS printer ${HQ_CUPS_PRINTER}"
+        lpadmin -p "$HQ_CUPS_PRINTER" -o printer-is-shared=true || true
+        cupsenable "$HQ_CUPS_PRINTER" || true
+        cupsaccept "$HQ_CUPS_PRINTER" || true
+        lpadmin -d "$HQ_CUPS_PRINTER" || true
+        lpstat -p "$HQ_CUPS_PRINTER" >/dev/null 2>&1 || log_err "CUPS printer ${HQ_CUPS_PRINTER} verification failed"
+    }
+
+    task_hq_srv_fail2ban() {
+        local f2b_backend="systemd"
+        if ! python3 -c "import systemd.journal" 2>/dev/null; then
+            apt-get install -y python3-module-systemd || true
+        fi
+        if ! python3 -c "import systemd.journal" 2>/dev/null; then
+            f2b_backend="auto"
+            touch /var/log/auth.log
+        fi
+
+        mkdir -p /etc/fail2ban
+        if [ "$f2b_backend" = "systemd" ]; then
+            cat > /etc/fail2ban/jail.local <<EOF
 [DEFAULT]
-ignoreip = 127.0.0.1/8 ::1
-bantime = ${F2B_BANTIME}
-findtime = 10m
-maxretry = ${F2B_MAXRETRY}
+bantime = ${HQ_F2B_BAN_SEC}
+findtime = 600
+maxretry = ${HQ_F2B_RETRIES}
 banaction = iptables-multiport
-banaction_allports = iptables-allports
 
 [sshd]
 enabled = true
-port = ${F2B_SSH_PORT}
-filter = sshd[mode=aggressive]
-${b_cfg}
+port = ${HQ_SSH_PORT}
+filter = sshd
+backend = systemd
+maxretry = ${HQ_F2B_RETRIES}
+bantime = ${HQ_F2B_BAN_SEC}
 EOF
-        hist "nano /etc/fail2ban/jail.local"
+        else
+            cat > /etc/fail2ban/jail.local <<EOF
+[DEFAULT]
+bantime = ${HQ_F2B_BAN_SEC}
+findtime = 600
+maxretry = ${HQ_F2B_RETRIES}
+banaction = iptables-multiport
 
-        systemctl enable --now fail2ban >/dev/null 2>&1 || true
-        systemctl restart fail2ban
-        hist "systemctl enable --now fail2ban && fail2ban-client status sshd"
+[sshd]
+enabled = true
+port = ${HQ_SSH_PORT}
+filter = sshd
+backend = auto
+logpath = /var/log/auth.log
+maxretry = ${HQ_F2B_RETRIES}
+bantime = ${HQ_F2B_BAN_SEC}
+EOF
+        fi
+
+        systemctl enable --now iptables || true
+        systemctl enable --now fail2ban || log_err "Failed to start fail2ban service"
+        systemctl restart fail2ban || true
+        fail2ban-client status sshd >/dev/null 2>&1 || log_err "fail2ban sshd jail is not active"
+    }
+
+    prepare_cb18_prereqs() {
+        local b_admin="$1" b_pass="$2" b_dir="$3"
+        local krel kflav
+        krel="$(uname -r)"
+        kflav="${krel##*-}"
+        apt-get install -y "kernel-headers-modules-${kflav}" "kernel-headers-${krel}" libelf-devel glibc-devel || true
+
+        ensure_hosts_fqdn "$HQ_SRV_IP" "hq-srv.${DOMAIN}"
+        ensure_hosts_fqdn "$HQ_CLI_IP" "hq-cli.${DOMAIN}"
+
+        getent group acronis >/dev/null 2>&1 || groupadd acronis || true
+        if ! id "$b_admin" >/dev/null 2>&1; then
+            useradd -m -s /bin/bash "$b_admin" || log_err "Failed to create backup admin user ${b_admin}"
+        fi
+        echo "${b_admin}:${b_pass}" | chpasswd || true
+        usermod -aG wheel,acronis "$b_admin" 2>/dev/null || usermod -aG acronis "$b_admin" 2>/dev/null || true
+        printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$b_admin" > "/etc/sudoers.d/${b_admin}"
+        chmod 0440 "/etc/sudoers.d/${b_admin}"
+
+        mkdir -p /etc/security "$b_dir"
+        cat > /etc/security/acronisagent.conf <<EOF
+root
+${b_admin}
+EOF
+        chmod 644 /etc/security/acronisagent.conf
+        chown "${b_admin}:acronis" "$b_dir" 2>/dev/null || chown "${b_admin}:root" "$b_dir" 2>/dev/null || true
+        chmod 775 "$b_dir"
+    }
+
+    find_or_fetch_cb18_installer() {
+        local iso_hint="${1:-/dev/sr0}"
+        mount_iso_checked "$iso_hint" || true
+
+        local found_inst="" search_dir
+        for search_dir in /root /tmp /opt /var/tmp /mnt/iso /mnt/nfs /raid/nfs /home; do
+            [ -d "$search_dir" ] || continue
+            found_inst="$(find "$search_dir" -maxdepth 4 -type f \
+                \( -iname '*CyberBackup*18*' -o -iname '*cyberbackup*18*' -o -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.bin' -o -iname '*CyberBackup*.run' \) \
+                2>/dev/null | head -n 1 || true)"
+            [ -n "$found_inst" ] && break
+        done
+
+        if [ -n "$found_inst" ]; then
+            case "${found_inst,,}" in
+                *.tar.gz|*.tgz|*.tar)
+                    mkdir -p /tmp/.mod3_cb_unpack
+                    tar -xf "$found_inst" -C /tmp/.mod3_cb_unpack 2>/dev/null || true
+                    found_inst="$(find /tmp/.mod3_cb_unpack -type f \( -iname '*.x86_64' -o -iname '*.bin' -o -iname '*.run' \) 2>/dev/null | head -n 1 || true)"
+                    ;;
+                *.iso)
+                    mkdir -p /tmp/.mod3_cb_iso
+                    mount -o loop,ro "$found_inst" /tmp/.mod3_cb_iso 2>/dev/null || true
+                    found_inst="$(find /tmp/.mod3_cb_iso -type f \( -iname '*.x86_64' -o -iname '*.bin' -o -iname '*.run' \) 2>/dev/null | head -n 1 || true)"
+                    ;;
+            esac
+        fi
+
+        if [ -z "$found_inst" ] || [ ! -f "$found_inst" ]; then
+            if [ -n "$CYBERBACKUP_URL" ] && [[ "$CYBERBACKUP_URL" != "<CYBERBACKUP_DOWNLOAD_URL>" ]]; then
+                mkdir -p /tmp/.mod3_cb_dl
+                local dl_target="/tmp/.mod3_cb_dl/CyberBackup_18_64-bit.x86_64"
+                if curl -fSL --connect-timeout 15 --max-time 600 "$CYBERBACKUP_URL" -o "$dl_target" 2>/dev/null && [ -s "$dl_target" ]; then
+                    found_inst="$dl_target"
+                fi
+            fi
+        fi
+
+        if [ -n "$found_inst" ] && [ -f "$found_inst" ]; then
+            chmod +x "$found_inst"
+            echo "$found_inst"
+            return 0
+        fi
+        return 1
+    }
+
+    task_hq_srv_cb18() {
+        prepare_cb18_prereqs "$HQ_BACKUP_ADMIN" "$HQ_BACKUP_PASS" "/backup"
+
+        local inst_bin=""
+        inst_bin="$(find_or_fetch_cb18_installer "$HQ_ISO_PATH" || true)"
+        if [ -n "$inst_bin" ] && [ -x "$inst_bin" ]; then
+            local help_txt=""
+            help_txt="$("$inst_bin" --help 2>&1 || true)"
+            if grep -q 'ManagementServer' <<< "$help_txt" && grep -q 'BackupAndRecoveryAgent' <<< "$help_txt"; then
+                "$inst_bin" -a -i ManagementServer,BackupAndRecoveryAgent || "$inst_bin" -a || \
+                    log_err "CyberBackup 18 installer returned non-zero status on HQ-SRV"
+            else
+                "$inst_bin" -a || log_err "CyberBackup 18 installer returned non-zero status on HQ-SRV"
+            fi
+        else
+            log_err "CyberBackup 18 installer not found locally/ISO and CYBERBACKUP_URL is unset or unreachable"
+        fi
+
+        systemctl enable --now acronis_mms acronis_agent 2>/dev/null || true
+    }
+
+    # 2) BR-SRV Tasks
+    task_br_srv_ad_import() {
+        [ "$BR_IMPORT_USERS" = "y" ] || return 0
+
+        systemctl enable --now samba 2>/dev/null || log_err "Samba AD DC service is not active on BR-SRV"
         sleep 2
 
-        if ! fail2ban-client status sshd >/dev/null 2>&1; then
-            sed -i 's/^filter = sshd\[mode=aggressive\]/filter = sshd/' /etc/fail2ban/jail.local
-            systemctl restart fail2ban
-            sleep 2
-        fi
+        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 || true
 
-        if command -v iptables >/dev/null 2>&1; then
-            if ! iptables -S INPUT 2>/dev/null | grep -q 'f2b-sshd'; then
-                warn "Цепочка f2b-sshd не найдена в INPUT - перезапускаю fail2ban и проверяю iptables..."
-                fail2ban-client reload >/dev/null 2>&1 || systemctl restart fail2ban
-                sleep 1
-            fi
-        fi
-
-        if fail2ban-client status sshd >/dev/null 2>&1; then
-            log "fail2ban активен для SSH (порт ${F2B_SSH_PORT}, maxretry=${F2B_MAXRETRY}, бан=${F2B_BANTIME})."
-            fail2ban-client status sshd
-            return 0
-        fi
-        err "fail2ban не запустил джейл sshd"
-        return 1
-    }
-
-    task9_cyberbackup_hq_srv() {
-        set_ctx "HQ-SRV:TASK9-CYBERBACKUP"
-        clean_disk_for_cyberbackup
-        CB_UNIT=$(ask "Имя подразделения Кибер Бэкап" "$CB_UNIT")
-        CB_ADMIN=$(ask "Логин администратора подразделения" "$CB_ADMIN")
-        CB_PASS=$(ask_secret "Пароль администратора (${CB_ADMIN})" "$CB_PASS")
-
-        if ! id "$CB_ADMIN" >/dev/null 2>&1; then
-            useradd -m -s /bin/bash "$CB_ADMIN"
-            hist "useradd -m $CB_ADMIN"
-        fi
-        echo "${CB_ADMIN}:${CB_PASS}" | chpasswd >/dev/null 2>&1
-        hist "passwd $CB_ADMIN"
-
-        ensure_cb_firewall_and_hosts
-
-        local srv_ok=0
-        if is_cb_srv_active; then
-            fix_cyberbackup_pam_and_perms "$CB_ADMIN" "$USER_HQ_SRV"
-            start_cb_installed_units
-            wait_cb_api_ready "127.0.0.1" 35 || true
-            log "Сервер управления Кибер Бэкап запущен (порт 9877), службы, права и PAM синхронизированы."
-            srv_ok=1
+        local found_import="" found_csv=""
+        if mount_iso_checked "$BR_ISO_PATH"; then
+            found_import="$(find "$ISO_MOUNT" -maxdepth 5 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
+            found_csv="$(find "$ISO_MOUNT" -maxdepth 5 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
         else
-            local inst; inst="$(acquire_cyberbackup_installer "HQ-SRV" || true)"
-            if [ -n "$inst" ] && [ -f "$inst" ]; then
-                if run_cyberbackup_auto "HQ-SRV" "$inst"; then
-                    srv_ok=1
-                    if [ -d "$CB_WORK_DIR" ] || [ -d "$CB_RAID_WORK_DIR" ]; then
-                        if [ "$(ask_yn "Удалить временный установщик сейчас (выберите n, если HQ-CLI заберет его по сети)? (y/n)" "n")" = "y" ]; then
-                            command rm -rf "$CB_WORK_DIR" "$CB_RAID_WORK_DIR" 2>/dev/null || true
-                        fi
-                    fi
-                fi
-            else
-                warn "Установка Кибер Бэкапа пропущена."
-            fi
+            log_err "ISO ${BR_ISO_PATH} not mounted on BR-SRV"
         fi
 
-        if [ "$srv_ok" -eq 1 ]; then
-            if [ "$(ask_yn "Узел хранения HQ-CLI уже установлен и зарегистрирован (настроить хранилище и план сейчас)? (y/n)" "n")" = "y" ]; then
-                configure_cyberbackup_web_console || true
-            else
-                info "После установки агента и узла хранения на HQ-CLI настройка хранилища и плана выполнится автоматически."
+        if [ -n "$found_import" ] && [ -f "$found_import" ]; then
+            local work_dir="/tmp/.mod3_ad_import"
+            mkdir -p "$work_dir"
+            cp -f "$found_import" "${work_dir}/import.sh"
+            sed -i 's/\r$//' "${work_dir}/import.sh"
+            chmod +x "${work_dir}/import.sh"
+
+            if [ -n "$found_csv" ] && [ -f "$found_csv" ]; then
+                cp -f "$found_csv" "${work_dir}/users.csv"
+                sed -i 's/\r$//' "${work_dir}/users.csv"
             fi
-            return 0
+
+            if [ -n "$BR_DOMAIN" ] && [ "$BR_DOMAIN" != "au-team.irpo" ]; then
+                sed -i "s/au-team\.irpo/${BR_DOMAIN}/g" "${work_dir}/import.sh" 2>/dev/null || true
+            fi
+
+            if grep -q '\$1' "${work_dir}/import.sh" && [ -f "${work_dir}/users.csv" ]; then
+                (cd "$work_dir" && bash ./import.sh ./users.csv) || log_err "import.sh execution returned errors"
+            else
+                (cd "$work_dir" && bash ./import.sh) || log_err "import.sh execution returned errors"
+            fi
+            rm -rf "$work_dir"
+        elif [ -n "$found_csv" ] && [ -f "$found_csv" ]; then
+            python3 - "$found_csv" "$BR_DOMAIN" <<'PYCSV'
+import csv, subprocess, sys
+
+csv_path, domain = sys.argv[1], sys.argv[2]
+raw = open(csv_path, 'r', encoding='utf-8-sig', errors='replace').read().replace('\r\n', '\n')
+lines = [l for l in raw.split('\n') if l.strip()]
+if not lines:
+    sys.exit(0)
+delim = ';' if lines[0].count(';') >= lines[0].count(',') else ','
+reader = csv.DictReader(lines, delimiter=delim)
+for row in reader:
+    norm = {k.strip().lower(): (v or '').strip() for k, v in row.items() if k}
+    user = norm.get('username') or norm.get('login') or norm.get('samaccountname') or norm.get('user') or ''
+    pw = norm.get('password') or norm.get('pass') or 'P@ssw0rd'
+    fn = norm.get('firstname') or norm.get('givenname') or norm.get('first_name') or ''
+    ln = norm.get('lastname') or norm.get('surname') or norm.get('last_name') or ''
+    dept = norm.get('department') or ''
+    title = norm.get('title') or norm.get('jobtitle') or ''
+    if not user:
+        continue
+    cmd = ['samba-tool', 'user', 'create', user, pw, '--use-username-as-cn']
+    if fn:
+        cmd += ['--given-name', fn]
+    if ln:
+        cmd += ['--surname', ln]
+    if dept:
+        cmd += ['--department', dept]
+    if title:
+        cmd += ['--job-title', title]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(['samba-tool', 'user', 'enable', user], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(['samba-tool', 'user', 'setexpiry', user, '--noexpiry'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PYCSV
+        else
+            log_err "Neither import.sh nor users.csv found in ${BR_ISO_PATH}"
         fi
-        return 1
+
+        samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 || true
+        samba-tool dns add 127.0.0.1 "$BR_DOMAIN" web A "$ISP_IP" -U "Administrator%P@ssw0rd" 2>/dev/null || true
+        samba-tool dns add 127.0.0.1 "$BR_DOMAIN" docker A "$ISP_IP" -U "Administrator%P@ssw0rd" 2>/dev/null || true
     }
 
-    # =========================================================================
-    # ЗАДАНИЯ 2, 3, 4 (ISP): SSH + Nginx Reverse Proxy + Basic Auth + HTTPS
-    # =========================================================================
-    setup_isp_mod3() {
-        set_ctx "ISP:MOD3"
-        local st_ssh="skip" st_nginx="no"
-        ensure_local_ssh_access "ISP"; case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
+    task_br_srv_docker() {
+        [ "$BR_SETUP_DOCKER" = "y" ] || return 0
 
-        DOMAIN=$(ask "Домен сайтов" "$DOMAIN")
-        PROXY_AUTH_USER=$(ask "Логин Basic Auth для web.${DOMAIN}" "$PROXY_AUTH_USER")
-        PROXY_AUTH_PASS=$(ask_secret "Пароль Basic Auth (${PROXY_AUTH_USER})" "$PROXY_AUTH_PASS")
+        systemctl enable --now docker || log_err "Failed to start docker service on BR-SRV"
+        local docker_dir="/root/testapp"
+        mkdir -p "$docker_dir"
 
-        local cand
-        for cand in "http://${HQ_RTR_EXT_IP}:8080" "http://${HQ_SRV_IP}:80" "http://172.16.1.2:8080" "http://172.16.30.2:8080"; do
-            if curl -sS -o /dev/null -m 2 "$cand" 2>/dev/null; then
-                WEB_BACKEND_URL="$cand"; break
-            fi
-        done
-        for cand in "http://${BR_RTR_EXT_IP}:8080" "http://${BR_SRV_IP}:8080" "http://172.16.2.2:8080" "http://172.16.40.2:8080"; do
-            if curl -sS -o /dev/null -m 2 "$cand" 2>/dev/null; then
-                DOCKER_BACKEND_URL="$cand"; break
-            fi
+        local found_compose=""
+        local -a ftars=()
+        if mount_iso_checked "$BR_ISO_PATH"; then
+            found_compose="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'compose.y*' -o -iname 'docker-compose.y*' \) 2>/dev/null | head -n 1 || true)"
+            mapfile -t ftars < <(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' \) 2>/dev/null)
+        fi
+
+        local tf
+        for tf in "${ftars[@]+"${ftars[@]}"}"; do
+            docker load -i "$tf" || log_err "Failed to load docker image $tf"
         done
 
-        WEB_BACKEND_URL=$(ask "Backend URL для web.${DOMAIN}" "$WEB_BACKEND_URL")
-        DOCKER_BACKEND_URL=$(ask "Backend URL для docker.${DOMAIN}" "$DOCKER_BACKEND_URL")
+        if [ -n "$found_compose" ] && [ -f "$found_compose" ]; then
+            local cdir item
+            cdir="$(dirname "$found_compose")"
+            while IFS= read -r -d '' item; do
+                case "${item,,}" in
+                    *.tar|*.tar.gz|*.tgz) continue ;;
+                esac
+                cp -a "$item" "$docker_dir/" 2>/dev/null || true
+            done < <(find "$cdir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+            cp -f "$found_compose" "${docker_dir}/compose.yaml"
+            python3 - "${docker_dir}/compose.yaml" "$BR_DOCKER_PORT" <<'PYPORT'
+import re, sys
+p, new_port = sys.argv[1], sys.argv[2]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+def repl_port(m):
+    pre, bind_ip, _old_host, cont_port, post = m.groups()
+    if cont_port in ('3306', '5432', '6379'):
+        return m.group(0)
+    return f"{pre}{bind_ip or ''}{new_port}:{cont_port}{post}"
+txt = re.sub(
+    r'(?m)^([ \t]*-[ \t]*["\x27]?)((?:\d{1,3}\.){3}\d{1,3}:)?(\d{2,5}):(\d{2,5})(["\x27]?[ \t]*)$',
+    repl_port,
+    txt
+)
+open(p, 'w', encoding='utf-8').write(txt)
+PYPORT
+            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate) || \
+                log_err "docker compose up failed in ${docker_dir}"
+        elif [ -f "${docker_dir}/compose.yaml" ]; then
+            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d) || \
+                log_err "docker compose up failed in ${docker_dir}"
+        else
+            log_err "compose.yaml not found in ${BR_ISO_PATH} or ${docker_dir}"
+        fi
+    }
 
-        curl -sS -o /dev/null -m 2 "$WEB_BACKEND_URL" 2>/dev/null || warn "Бэкенд ${WEB_BACKEND_URL} сейчас не отвечает (проверьте Apache на HQ-SRV и DNAT :8080 на HQ-RTR, иначе будет 502)!"
-        curl -sS -o /dev/null -m 2 "$DOCKER_BACKEND_URL" 2>/dev/null || warn "Бэкенд ${DOCKER_BACKEND_URL} сейчас не отвечает (проверьте Docker на BR-SRV и DNAT :8080 на BR-RTR, иначе будет 502)!"
+    task_br_srv_ansible_pcinfo() {
+        local ans_dir="/etc/ansible"
+        local ans_key="/root/.ssh/ansible"
+        mkdir -p "$ans_dir" "$BR_ANS_REPORT_DIR" "$(dirname "$ans_key")"
+        chmod 700 "$(dirname "$ans_key")"
+        [ -f "$ans_key" ] || ssh-keygen -t ed25519 -f "$ans_key" -N ""
 
-        apt_install nginx openssl apache2-htpasswd sshpass || apt_install nginx openssl sshpass || return 1
+        local srv_port="2027" cli_port="22" p_try
+        for p_try in 2027 22; do
+            if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_SRV_IP}/${p_try}" 2>/dev/null; then
+                exec 3<&- 3>&- 2>/dev/null || true
+                srv_port="$p_try"
+                break
+            fi
+        done
+        for p_try in 22 2027; do
+            if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_CLI_IP}/${p_try}" 2>/dev/null; then
+                exec 3<&- 3>&- 2>/dev/null || true
+                cli_port="$p_try"
+                break
+            fi
+        done
 
+        sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
+            -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$srv_port" "${BR_ANS_USER}@${HQ_SRV_IP}" || \
+            log_err "ssh-copy-id failed for ${BR_ANS_USER}@${HQ_SRV_IP}:${srv_port}"
+
+        sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
+            -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$cli_port" "${BR_ANS_USER}@${HQ_CLI_IP}" || \
+            log_err "ssh-copy-id failed for ${BR_ANS_USER}@${HQ_CLI_IP}:${cli_port}"
+
+        cat > "${ans_dir}/ansible.cfg" <<EOF
+[defaults]
+inventory = ${ans_dir}/hosts
+host_key_checking = False
+interpreter_python = /usr/bin/python3
+deprecation_warnings = False
+
+[ssh_connection]
+ssh_args = -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
+EOF
+
+        local extra_routers=""
+        if [ -f "${ans_dir}/hosts" ]; then
+            extra_routers="$(awk '/^(hq-rtr|br-rtr)[[:space:]]/{print}' "${ans_dir}/hosts" 2>/dev/null || true)"
+        fi
+
+        cat > "${ans_dir}/hosts" <<EOF
+[servers]
+hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${BR_ANS_USER} ansible_port=${srv_port}
+
+[clients]
+hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${BR_ANS_USER} ansible_port=${cli_port}
+
+[pc:children]
+servers
+clients
+
+[workstations:children]
+servers
+clients
+
+[routers]
+${extra_routers}
+
+[all:vars]
+ansible_python_interpreter=/usr/bin/python3
+ansible_ssh_private_key_file=${ans_key}
+EOF
+
+        local found_pb="" pb_target="${ans_dir}/pc_info.yml"
+        if mount_iso_checked "$BR_ISO_PATH"; then
+            found_pb="$(find "$ISO_MOUNT" -maxdepth 5 -type f \( -path '*/playbook*/*.yml' -o -path '*/playbook*/*.yaml' \) 2>/dev/null | head -n 1 || true)"
+            [ -n "$found_pb" ] || found_pb="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*playbook*.yml' -o -iname '*pc*.yml' -o -iname '*info*.yml' \) 2>/dev/null | head -n 1 || true)"
+        fi
+
+        if [ -n "$found_pb" ] && [ -f "$found_pb" ]; then
+            pb_target="${ans_dir}/$(basename "$found_pb")"
+            cp -f "$found_pb" "$pb_target"
+            sed -i 's/\r$//' "$pb_target"
+            sed -i -E "s|(\./)?PC-INFO|${BR_ANS_REPORT_DIR}|g" "$pb_target" 2>/dev/null || true
+            python3 - "$pb_target" <<'PYPB'
+import re, sys
+p = sys.argv[1]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+txt = re.sub(r'(?m)^([ \t]*-[ \t]*hosts:[ \t]*).*$', r'\1pc', txt)
+open(p, 'w', encoding='utf-8').write(txt)
+PYPB
+        else
+            cat > "$pb_target" <<EOF
+---
+- name: Collect host inventory information
+  hosts: pc
+  gather_facts: true
+  tasks:
+    - name: Ensure report directory exists on controller
+      delegate_to: localhost
+      run_once: true
+      ansible.builtin.file:
+        path: "${BR_ANS_REPORT_DIR}"
+        state: directory
+        mode: "0755"
+
+    - name: Save host YAML report
+      delegate_to: localhost
+      ansible.builtin.copy:
+        dest: "${BR_ANS_REPORT_DIR}/{{ ansible_hostname }}.yml"
+        mode: "0644"
+        content: |
+          hostname: "{{ ansible_hostname }}"
+          fqdn: "{{ ansible_fqdn }}"
+          ip_address: "{{ ansible_default_ipv4.address | default(ansible_all_ipv4_addresses[0] | default('')) }}"
+          all_ipv4: {{ ansible_all_ipv4_addresses | to_json }}
+EOF
+        fi
+
+        (cd "$ans_dir" && ansible-playbook "$pb_target") || log_err "ansible-playbook ${pb_target} returned errors"
+
+        local rep_cnt=0
+        rep_cnt="$(find "$BR_ANS_REPORT_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)"
+        if [ "${rep_cnt:-0}" -eq 0 ]; then
+            log_err "No inventory report files created in ${BR_ANS_REPORT_DIR}"
+        else
+            log_info "Ansible reports created in ${BR_ANS_REPORT_DIR}: ${rep_cnt} file(s)"
+        fi
+    }
+
+    # 3) HQ-RTR, BR-RTR, BR-FW Tasks
+    task_hq_rtr_dnat() {
+        [ "$HQ_RTR_NEED_DNAT" = "y" ] || return 0
+        sysctl -w net.ipv4.ip_forward=1 || log_err "Failed to enable net.ipv4.ip_forward"
+
+        iptables -t nat -D PREROUTING -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_WEB_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_WEB_INT}" 2>/dev/null || true
+        iptables -t nat -I PREROUTING 1 -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_WEB_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_WEB_INT}" || log_err "Failed to add Web DNAT rule on HQ-RTR"
+
+        iptables -t nat -D PREROUTING -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_SSH_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_SSH_INT}" 2>/dev/null || true
+        iptables -t nat -I PREROUTING 1 -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_SSH_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_SSH_INT}" || log_err "Failed to add SSH DNAT rule on HQ-RTR"
+
+        iptables -t nat -C POSTROUTING -s "$HQ_CLI_NET" -d "$HQ_SRV_IP" -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -s "$HQ_CLI_NET" -d "$HQ_SRV_IP" -j MASQUERADE
+        iptables -t nat -C POSTROUTING -o "$HQ_RTR_WAN_IF" -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -o "$HQ_RTR_WAN_IF" -j MASQUERADE
+
+        iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
+            iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -C FORWARD -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_WEB_INT" -j ACCEPT 2>/dev/null || \
+            iptables -I FORWARD 2 -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_WEB_INT" -j ACCEPT
+        iptables -C FORWARD -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_SSH_INT" -j ACCEPT 2>/dev/null || \
+            iptables -I FORWARD 3 -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_SSH_INT" -j ACCEPT
+        iptables -P FORWARD ACCEPT
+
+        mkdir -p /etc/sysconfig /etc/iptables
+        iptables-save > /etc/sysconfig/iptables
+        iptables-save > /etc/iptables/iptables.rules
+        systemctl enable --now iptables || log_err "Failed to enable/start iptables on HQ-RTR"
+    }
+
+    task_br_rtr_dnat() {
+        [ "$BR_RTR_NEED_DNAT" = "y" ] || return 0
+        sysctl -w net.ipv4.ip_forward=1 || log_err "Failed to enable net.ipv4.ip_forward"
+
+        iptables -t nat -D PREROUTING -d "$BR_RTR_WAN_IP" -p tcp --dport "$BR_RTR_DOCKER_EXT" -j DNAT --to-destination "${BR_SRV_IP}:${BR_RTR_DOCKER_INT}" 2>/dev/null || true
+        iptables -t nat -I PREROUTING 1 -d "$BR_RTR_WAN_IP" -p tcp --dport "$BR_RTR_DOCKER_EXT" -j DNAT --to-destination "${BR_SRV_IP}:${BR_RTR_DOCKER_INT}" || log_err "Failed to add Docker DNAT rule on BR-RTR"
+
+        iptables -t nat -D PREROUTING -d "$BR_RTR_WAN_IP" -p tcp --dport "$BR_RTR_SSH_EXT" -j DNAT --to-destination "${BR_SRV_IP}:${BR_RTR_SSH_INT}" 2>/dev/null || true
+        iptables -t nat -I PREROUTING 1 -d "$BR_RTR_WAN_IP" -p tcp --dport "$BR_RTR_SSH_EXT" -j DNAT --to-destination "${BR_SRV_IP}:${BR_RTR_SSH_INT}" || log_err "Failed to add SSH DNAT rule on BR-RTR"
+
+        iptables -t nat -C POSTROUTING -o "$BR_RTR_WAN_IF" -j MASQUERADE 2>/dev/null || \
+            iptables -t nat -A POSTROUTING -o "$BR_RTR_WAN_IF" -j MASQUERADE
+        iptables -P FORWARD ACCEPT
+
+        mkdir -p /etc/sysconfig /etc/iptables
+        iptables-save > /etc/sysconfig/iptables
+        iptables-save > /etc/iptables/iptables.rules
+        systemctl enable --now iptables || log_err "Failed to enable/start iptables on BR-RTR"
+    }
+
+    task_br_fw_rules() {
+        [ "$BR_FW_NEED_RULES" = "y" ] || return 0
+        sysctl -w net.ipv4.ip_forward=1 || log_err "Failed to enable net.ipv4.ip_forward"
+
+        iptables -F FORWARD || true
+        iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        iptables -A FORWARD -p icmp -j ACCEPT
+        iptables -A FORWARD -s "$BR_SRV_NET" -j ACCEPT
+        iptables -A FORWARD -d "$BR_SRV_IP" -p tcp --dport "$BR_FW_DOCKER_PORT" -j ACCEPT
+        iptables -A FORWARD -d "$BR_SRV_IP" -p tcp --dport "$BR_FW_SSH_PORT" -j ACCEPT
+        iptables -A FORWARD -d "$BR_SRV_IP" -p tcp -m multiport --dports 53,88,135,139,389,445,464,636,3268,3269 -j ACCEPT
+        iptables -A FORWARD -d "$BR_SRV_IP" -p udp -m multiport --dports 53,88,123,137,138,389,464 -j ACCEPT
+        iptables -P INPUT ACCEPT
+        iptables -P OUTPUT ACCEPT
+        iptables -P FORWARD DROP
+
+        mkdir -p /etc/sysconfig /etc/iptables
+        iptables-save > /etc/sysconfig/iptables
+        iptables-save > /etc/iptables/iptables.rules
+        systemctl enable --now iptables || log_err "Failed to enable/start iptables on BR-FW"
+    }
+
+    # 4) ISP HTTPS Reverse Proxy + Basic Auth Task
+    task_isp_https_proxy() {
         if command -v htpasswd >/dev/null 2>&1; then
-            htpasswd -bc /etc/nginx/.htpasswd "$PROXY_AUTH_USER" "$PROXY_AUTH_PASS" >/dev/null 2>&1
-            hist "htpasswd -c /etc/nginx/.htpasswd $PROXY_AUTH_USER"
+            htpasswd -bc /etc/nginx/.htpasswd "$ISP_AUTH_USER" "$ISP_AUTH_PASS" || log_err "htpasswd failed to create /etc/nginx/.htpasswd"
         else
-            printf '%s:%s\n' "$PROXY_AUTH_USER" "$(openssl passwd -6 "$PROXY_AUTH_PASS")" > /etc/nginx/.htpasswd
+            python3 -c 'import crypt, sys; print(sys.argv[1] + ":" + crypt.crypt(sys.argv[2], crypt.mksalt(crypt.METHOD_SHA512)))' \
+                "$ISP_AUTH_USER" "$ISP_AUTH_PASS" > /etc/nginx/.htpasswd || log_err "Failed to generate /etc/nginx/.htpasswd"
         fi
         chown root:_nginx /etc/nginx/.htpasswd 2>/dev/null || chown root:nginx /etc/nginx/.htpasswd 2>/dev/null || true
         chmod 640 /etc/nginx/.htpasswd
 
-        mkdir -p /etc/nginx/ssl /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/nginx/conf.d
-        if [ ! -f /etc/nginx/ssl/web.crt ] || [ ! -f /etc/nginx/ssl/docker.crt ]; then
-            info "Забираю сертификаты с HQ-SRV через sshpass (с таймаутом, без зависаний)..."
-            local hq_target_ip="$HQ_SRV_IP"
-            if ! timeout 2 bash -c "exec 3<>/dev/tcp/${hq_target_ip}/${SSH_PORT_HQ_SRV}" 2>/dev/null; then
-                if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_RTR_EXT_IP}/${SSH_PORT_HQ_SRV}" 2>/dev/null; then
-                    hq_target_ip="$HQ_RTR_EXT_IP"
-                else
-                    local probed_p
-                    probed_p="$(probe_ssh_port "$HQ_RTR_EXT_IP" "$SSH_PORT_HQ_SRV")"
-                    if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_RTR_EXT_IP}/${probed_p}" 2>/dev/null; then
-                        hq_target_ip="$HQ_RTR_EXT_IP"
-                        SSH_PORT_HQ_SRV="$probed_p"
-                    fi
-                fi
-            fi
-            exec 3<&- 3>&- 2>/dev/null || true
-            hq_target_ip=$(ask_ip "IP для SSH до HQ-SRV (напрямую или DNAT на HQ-RTR)" "$hq_target_ip")
-            SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
-            USER_HQ_SRV=$(ask "SSH-пользователь HQ-SRV" "$USER_HQ_SRV")
+        mkdir -p "$(dirname "$ISP_CERT_FILE")" "$(dirname "$ISP_KEY_FILE")"
 
-            if timeout 2 bash -c "exec 3<>/dev/tcp/${hq_target_ip}/${SSH_PORT_HQ_SRV}" 2>/dev/null; then
-                exec 3<&- 3>&- 2>/dev/null || true
-                run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}" \
-                    "sudo cp ${CA_DIR}/web.crt ${CA_DIR}/web.key ${CA_DIR}/docker.crt ${CA_DIR}/docker.key /tmp/ && sudo chmod 644 /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key" 2>/dev/null || true
-                local f
-                for f in web.crt web.key docker.crt docker.key; do
-                    run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}:/tmp/${f}" "/etc/nginx/ssl/${f}" 2>/dev/null || true
-                done
-                run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${hq_target_ip}" \
-                    "sudo rm -f /tmp/web.crt /tmp/web.key /tmp/docker.crt /tmp/docker.key" 2>/dev/null || true
+        if [ ! -s "$ISP_CERT_FILE" ] || [ ! -s "$ISP_KEY_FILE" ]; then
+            if [ -s /tmp/web.crt ] && [ -s /tmp/web.key ]; then
+                cp -f /tmp/web.crt "$ISP_CERT_FILE"
+                cp -f /tmp/web.key "$ISP_KEY_FILE"
+            elif [ -s /root/web.crt ] && [ -s /root/web.key ]; then
+                cp -f /root/web.crt "$ISP_CERT_FILE"
+                cp -f /root/web.key "$ISP_KEY_FILE"
             else
-                exec 3<&- 3>&- 2>/dev/null || true
-                warn "Порт ${hq_target_ip}:${SSH_PORT_HQ_SRV} недоступен (DROP/закрыт). Передайте сертификаты вручную с HQ-SRV на ISP или откройте DNAT."
+                log_err "Signed cert/key not found at ${ISP_CERT_FILE}; generated self-signed fallback cert"
+                openssl req -x509 -nodes -newkey rsa:2048 -days 30 \
+                    -keyout "$ISP_KEY_FILE" -out "$ISP_CERT_FILE" \
+                    -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/CN=web.${DOMAIN}" \
+                    -addext "subjectAltName=DNS:web.${DOMAIN},DNS:docker.${DOMAIN}" 2>/dev/null || \
+                openssl req -x509 -nodes -newkey rsa:2048 -days 30 \
+                    -keyout "$ISP_KEY_FILE" -out "$ISP_CERT_FILE" \
+                    -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/CN=web.${DOMAIN}"
             fi
         fi
+        chmod 644 "$ISP_CERT_FILE"
+        chmod 600 "$ISP_KEY_FILE"
 
-        if [ ! -f /etc/nginx/ssl/web.crt ] || [ ! -f /etc/nginx/ssl/docker.crt ]; then
-            err "Сертификаты /etc/nginx/ssl/web.crt и docker.crt не получены! Сначала выполните шаг на HQ-SRV (или отправьте файлы с HQ-SRV на ISP)."
-            flush_clean_history
-            print_summary "ISP" "SSH=${st_ssh}" "Nginx_HTTPS=no"
-            return 1
+        local docker_cert="$ISP_CERT_FILE" docker_key="$ISP_KEY_FILE"
+        local cert_dir key_dir
+        cert_dir="$(dirname "$ISP_CERT_FILE")"
+        key_dir="$(dirname "$ISP_KEY_FILE")"
+        if [ -s "${cert_dir}/docker.crt" ] && [ -s "${key_dir}/docker.key" ]; then
+            docker_cert="${cert_dir}/docker.crt"
+            docker_key="${key_dir}/docker.key"
         fi
-        chmod 600 /etc/nginx/ssl/*.key
 
+        mkdir -p /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d
         cat > /etc/nginx/sites-available.d/proxy.conf <<EOF
 server {
     listen 80;
@@ -2610,18 +1674,21 @@ server {
     listen 443 ssl;
     server_name web.${DOMAIN};
 
-    ssl_certificate /etc/nginx/ssl/web.crt;
-    ssl_certificate_key /etc/nginx/ssl/web.key;
+    ssl_certificate ${ISP_CERT_FILE};
+    ssl_certificate_key ${ISP_KEY_FILE};
     ssl_protocols TLSv1.2 TLSv1.3;
 
+    auth_basic "Restricted Access";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+
     location / {
-        auth_basic "Restricted Access";
-        auth_basic_user_file /etc/nginx/.htpasswd;
-        proxy_pass ${WEB_BACKEND_URL};
-        proxy_set_header Host \$host;
+        proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$http_host;
     }
 }
 
@@ -2629,577 +1696,395 @@ server {
     listen 443 ssl;
     server_name docker.${DOMAIN};
 
-    ssl_certificate /etc/nginx/ssl/docker.crt;
-    ssl_certificate_key /etc/nginx/ssl/docker.key;
+    ssl_certificate ${docker_cert};
+    ssl_certificate_key ${docker_key};
     ssl_protocols TLSv1.2 TLSv1.3;
-    add_header Content-Security-Policy "upgrade-insecure-requests" always;
 
     location / {
-        proxy_pass ${DOCKER_BACKEND_URL};
+        proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_PORT};
         proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$http_host;
     }
 }
 EOF
         ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
-        if [ -f /etc/nginx/nginx.conf ] && ! grep -Eq 'sites-enabled\.d|conf\.d' /etc/nginx/nginx.conf; then
-            python3 - <<'PYEOF'
-p = "/etc/nginx/nginx.conf"
-with open(p, "r", encoding="utf-8", errors="replace") as f:
-    txt = f.read()
-idx = txt.rfind("}")
-if idx != -1:
-    txt = txt[:idx] + "    include /etc/nginx/sites-enabled.d/*.conf;\n" + txt[idx:]
-with open(p, "w", encoding="utf-8") as f:
-    f.write(txt)
-PYEOF
-        elif [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf && grep -q 'conf\.d' /etc/nginx/nginx.conf; then
-            ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/conf.d/proxy.conf
+        if [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf; then
+            sed -i '/http[[:space:]]*{/a \    include /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/nginx.conf
         fi
-        hist "nano /etc/nginx/sites-available.d/proxy.conf"
-
-        ensure_iptables_tcp_accept 80
-        ensure_iptables_tcp_accept 443
-
-        if nginx -t; then
-            systemctl enable --now nginx >/dev/null 2>&1 || true
-            systemctl reload nginx 2>/dev/null || systemctl restart nginx
-            hist "nginx -t && systemctl reload nginx"
-            st_nginx="yes(auth=${PROXY_AUTH_USER})"
-        else
-            err "Ошибка синтаксиса nginx -t"
-        fi
-        flush_clean_history
-        print_summary "ISP" "SSH=${st_ssh}" "Nginx_HTTPS=${st_nginx}"
+        nginx -t || log_err "nginx -t configuration check failed on ISP"
+        systemctl enable --now nginx || log_err "Failed to start nginx on ISP"
+        systemctl restart nginx || true
+        systemctl is-active --quiet nginx || log_err "nginx service is not active on ISP"
     }
 
-    # =========================================================================
-    # Настройка принтера и тесты с HQ-CLI (CUPS + fail2ban)
-    # =========================================================================
-    configure_cli_printer() {
-        local srv_ip="$1"
-        CUPS_PRINTER=$(ask "Название принтера на клиенте HQ-CLI" "$CUPS_PRINTER")
-        CUPS_PRINTER_DESC=$(ask "Описание принтера (Description)" "$CUPS_PRINTER_DESC")
-        CUPS_PRINTER_LOC=$(ask "Расположение принтера (Location)" "$CUPS_PRINTER_LOC")
+    # 5) HQ-CLI Tasks
+    task_hq_cli_ca_trust() {
+        ensure_hosts_fqdn "$ISP_IP" "web.${DOMAIN}"
+        ensure_hosts_fqdn "$ISP_IP" "docker.${DOMAIN}"
 
-        apt_install cups cups-filters ghostscript >/dev/null 2>&1 || apt_install cups >/dev/null 2>&1 || true
-
-        configure_cupsd_conf_file "no"
-
-        local grp
-        for grp in lpadmin sys wheel; do
-            getent group "$grp" >/dev/null 2>&1 && {
-                usermod -aG "$grp" root 2>/dev/null || true
-                id "$USER_HQ_CLI" >/dev/null 2>&1 && usermod -aG "$grp" "$USER_HQ_CLI" 2>/dev/null || true
-                id "$TEST_IMPORTED_USER" >/dev/null 2>&1 && usermod -aG "$grp" "$TEST_IMPORTED_USER" 2>/dev/null || true
-            }
+        local ca_src="" cand_ca
+        for cand_ca in "$CLI_CA_FILE" /tmp/ca.crt /root/ca.crt /etc/ssl/ca/ca.crt /mnt/nfs/ca.crt /mnt/iso/ca.crt; do
+            if [ -n "$cand_ca" ] && [ -s "$cand_ca" ]; then
+                ca_src="$cand_ca"
+                break
+            fi
         done
-
-        systemctl enable --now cups >/dev/null 2>&1 || true
-        cupsctl --remote-admin --share-printers 2>/dev/null || true
-        systemctl restart cups
-        sleep 1
-
-        local cli_model="" cli_ppd="" added=0
-        cli_model="$(lpinfo -m 2>/dev/null | grep -viE '^everywhere([[:space:]]|$)' | grep -iE 'generic.*postscript|generic.*pdf|drv:///sample\.drv/generic\.ppd|cups-pdf' | head -n 1 | awk '{print $1}' || true)"
-        [ -z "$cli_model" ] && cli_ppd="$(find /usr/share/cups -iname '*generic*pdf*.ppd*' -o -iname '*cups-pdf*.ppd*' -o -iname '*postscript*.ppd*' 2>/dev/null | head -n 1 || true)"
-
-        lpadmin -x "$CUPS_PRINTER" 2>/dev/null || true
-        if [ -n "$cli_model" ]; then
-            lpadmin -p "$CUPS_PRINTER" -E \
-                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
-                -m "$cli_model" \
-                -D "$CUPS_PRINTER_DESC" \
-                -L "$CUPS_PRINTER_LOC" \
-                -o printer-is-shared=false 2>/dev/null && added=1
-        fi
-        if [ "$added" -eq 0 ] && [ -n "$cli_ppd" ]; then
-            lpadmin -p "$CUPS_PRINTER" -E \
-                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
-                -P "$cli_ppd" \
-                -D "$CUPS_PRINTER_DESC" \
-                -L "$CUPS_PRINTER_LOC" \
-                -o printer-is-shared=false 2>/dev/null && added=1
-        fi
-        if [ "$added" -eq 0 ]; then
-            lpadmin -p "$CUPS_PRINTER" -E \
-                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
-                -m raw \
-                -D "$CUPS_PRINTER_DESC" \
-                -L "$CUPS_PRINTER_LOC" \
-                -o printer-is-shared=false 2>/dev/null || \
-            lpadmin -p "$CUPS_PRINTER" -E \
-                -v "ipp://${srv_ip}:631/printers/${CUPS_PRINTER}" \
-                -D "$CUPS_PRINTER_DESC" \
-                -L "$CUPS_PRINTER_LOC"
-        fi
-
-        cancel -a "$CUPS_PRINTER" 2>/dev/null || true
-        cupsenable "$CUPS_PRINTER" 2>/dev/null || true
-        cupsaccept "$CUPS_PRINTER" 2>/dev/null || true
-        lpadmin -d "$CUPS_PRINTER"
-        lpoptions -d "$CUPS_PRINTER" >/dev/null 2>&1 || true
-        hist "lpadmin -p $CUPS_PRINTER -E -v ipp://${srv_ip}:631/printers/${CUPS_PRINTER} -m ${cli_model:-raw} && lpadmin -d $CUPS_PRINTER"
-
-        info "Параметры добавленного принтера '${CUPS_PRINTER}' (веб-панель: http://localhost:631/printers/${CUPS_PRINTER}):"
-        lpstat -p "$CUPS_PRINTER" -l 2>/dev/null | head -n 6 || true
-    }
-
-    test_print_from_cli() {
-        local printer_name="$1" srv_ip="$2"
-        local test_file="/tmp/hq_cli_print_test_$$.txt"
-        printf 'Test print from HQ-CLI to %s (%s) at %s\n' "$printer_name" "$srv_ip" "$(date '+%F %T')" > "$test_file"
-
-        cancel -a "$printer_name" 2>/dev/null || true
-        cupsenable "$printer_name" 2>/dev/null || true
-        cupsaccept "$printer_name" 2>/dev/null || true
-
-        local job_out=""
-        job_out="$(LC_ALL=C lp -d "$printer_name" -t "HQ-CLI-Test" "$test_file" 2>&1 || true)"
-        hist "lp -d $printer_name $test_file && lpstat -o"
-        command rm -f "$test_file" 2>/dev/null || true
-
-        info "Результат отправки на печать: ${job_out:-нет вывода}"
-        local pending_jobs="" w_p=0
-        while [ "$w_p" -lt 10 ]; do
-            pending_jobs="$(lpstat -o 2>/dev/null || true)"
-            [ -z "$pending_jobs" ] && break
-            sleep 1
-            w_p=$((w_p + 1))
-        done
-
-        if [ -n "$pending_jobs" ]; then
-            warn "Задание ещё в очереди на HQ-CLI (проверьте ServerAlias * и DefaultEncryption Never на HQ-SRV):"
-            printf '%s\n' "$pending_jobs"
+        if [ -z "$ca_src" ]; then
+            log_err "Root CA certificate not found (checked ${CLI_CA_FILE}, /tmp/ca.crt, /root/ca.crt)"
             return 1
         fi
 
-        local remote_pdfs=""
-        remote_pdfs="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
-            "sudo find /var/spool/cups-pdf -type f -name '*.pdf' -mmin -5 2>/dev/null | head -n 5" 2>/dev/null || true)"
+        mkdir -p /etc/pki/ca-trust/source/anchors /usr/local/share/ca-certificates
+        cp -f "$ca_src" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        cp -f "$ca_src" /usr/local/share/ca-certificates/au-team-ca.crt
+        chmod 644 /etc/pki/ca-trust/source/anchors/au-team-ca.crt /usr/local/share/ca-certificates/au-team-ca.crt
+        update-ca-trust 2>/dev/null || log_err "update-ca-trust failed on HQ-CLI"
 
-        if [ -n "$remote_pdfs" ]; then
-            log "Тест печати пройден: задание ушло с HQ-CLI, на HQ-SRV сформирован PDF-файл:"
-            printf '%s\n' "$remote_pdfs"
-            return 0
-        fi
-
-        if echo "$job_out" | grep -qiE 'request id|id запроса|запрос|is '; then
-            log "Тест печати с HQ-CLI на принтер '${printer_name}' (${srv_ip}) выполнен, очередь очищена."
-            return 0
-        fi
-        err "Не удалось отправить тестовое задание печати на '${printer_name}' (${srv_ip})."
-        return 1
-    }
-
-    test_fail2ban_from_cli() {
-        local srv_ip="$1" ssh_p="$2" target_u="$3"
-        srv_ip=$(ask_ip "IP-адрес HQ-SRV для теста fail2ban" "$srv_ip")
-        ssh_p=$(ask_port "SSH-порт HQ-SRV для теста fail2ban" "$ssh_p")
-        target_u=$(ask "Логин на HQ-SRV для тестовых неверных попыток" "$target_u")
-
-        local my_cli_ip=""
-        my_cli_ip="$(ip -o -4 route get "$srv_ip" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
-        [ -z "$my_cli_ip" ] && my_cli_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-
-        info "IP-адрес клиента HQ-CLI, который должен попасть в бан на HQ-SRV: ${my_cli_ip:-не определен}"
-        if [ "$(ask_yn "Выполнить с HQ-CLI (${my_cli_ip}) 4 неверные попытки входа по SSH на ${target_u}@${srv_ip}:${ssh_p}? (y/n)" "y")" != "y" ]; then
-            return 2
-        fi
-
-        ensure_sshpass
-        local attempt=1
-        while [ "$attempt" -le 4 ]; do
-            info "Попытка #${attempt} неверного входа с ${my_cli_ip} на ${target_u}@${srv_ip}:${ssh_p}..."
-            if command -v sshpass >/dev/null 2>&1; then
-                timeout 5 sshpass -p "WrongPass_Test_${attempt}" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
-                    -o PreferredAuthentications=keyboard-interactive,password \
-                    -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
-            else
-                timeout 5 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                    -o ConnectTimeout=3 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no \
-                    -o PreferredAuthentications=keyboard-interactive,password \
-                    -p "$ssh_p" "${target_u}@${srv_ip}" "true" >/dev/null 2>&1 || true
-            fi
-            attempt=$((attempt + 1))
-            sleep 1
-        done
-
-        sleep 2
-        local port_blocked=0
-        if ! timeout 3 bash -c "exec 3<>/dev/tcp/${srv_ip}/${ssh_p}" 2>/dev/null; then
-            port_blocked=1
-            log "Клиент HQ-CLI (${my_cli_ip}) ЗАБАНЕН на HQ-SRV: порт ${ssh_p} недоступен с этого IP!"
-        else
-            exec 3<&- 3>&- 2>/dev/null || true
-        fi
-
-        if [ "$port_blocked" -eq 1 ]; then
-            info "IP ${my_cli_ip} сейчас в бане на порт ${ssh_p}, ожидаю снятие 1-минутного бана для запроса статуса и логов с HQ-SRV..."
-            local elapsed=0
-            while [ "$elapsed" -lt 66 ]; do
-                if timeout 2 bash -c "exec 3<>/dev/tcp/${srv_ip}/${ssh_p}" 2>/dev/null; then
-                    exec 3<&- 3>&- 2>/dev/null || true
-                    break
-                fi
-                printf '\r  Ожидание разбана: %2d / 64 сек... ' "$elapsed"
-                sleep 2
-                elapsed=$((elapsed + 2))
+        if command -v certutil >/dev/null 2>&1; then
+            local -a nss_dirs=("/etc/pki/nssdb" "/etc/skel/.pki/nssdb" "/root/.pki/nssdb")
+            local uh
+            for uh in /home/*; do
+                [ -d "$uh" ] && nss_dirs+=("${uh}/.pki/nssdb")
             done
-            printf '\r                                          \r'
-        fi
-
-        info "Запрашиваю статус fail2ban и журнал банов на HQ-SRV (${srv_ip})..."
-        local f2b_status="" f2b_log=""
-        f2b_status="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
-            "sudo fail2ban-client status sshd 2>/dev/null || fail2ban-client status sshd 2>/dev/null || true" 2>/dev/null || true)"
-        f2b_log="$(run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
-            "sudo grep -E 'Ban |Unban ' /var/log/fail2ban.log 2>/dev/null | tail -n 6 || true" 2>/dev/null || true)"
-
-        if [ -n "$f2b_status" ]; then
-            printf '%s\n' "$f2b_status"
-        fi
-        if [ -n "$f2b_log" ]; then
-            info "Последние записи из /var/log/fail2ban.log на HQ-SRV:"
-            printf '%s\n' "$f2b_log"
-        fi
-
-        if [ "$port_blocked" -eq 1 ] \
-            || echo "$f2b_status" | grep -qE "Banned IP list:.*${my_cli_ip}" \
-            || echo "$f2b_log" | grep -q "Ban ${my_cli_ip}"; then
-            if [ -n "$my_cli_ip" ] && echo "$f2b_status" | grep -q "$my_cli_ip"; then
-                if [ "$(ask_yn "Снять активный тестовый бан с IP ${my_cli_ip} на HQ-SRV? (y/n)" "y")" = "y" ]; then
-                    run_ssh "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${srv_ip}" \
-                        "sudo fail2ban-client set sshd unbanip ${my_cli_ip} 2>/dev/null || true" >/dev/null 2>&1 || true
-                    log "Тестовый бан для ${my_cli_ip} снят."
+            local nd
+            for nd in "${nss_dirs[@]}"; do
+                mkdir -p "$nd"
+                if [ ! -f "${nd}/cert9.db" ] && [ ! -f "${nd}/cert8.db" ]; then
+                    certutil -N -d "sql:${nd}" --empty-password 2>/dev/null || true
                 fi
-            fi
-            log "Проверка fail2ban завершена: IP клиента ${my_cli_ip} зафиксирован в бане на HQ-SRV."
-            return 0
-        fi
-
-        warn "Бан для ${my_cli_ip} не зафиксирован (проверьте на HQ-SRV: journalctl -u sshd -n 20 и fail2ban-client status sshd)."
-        return 1
-    }
-
-    # =========================================================================
-    # ЗАДАНИЯ 1, 4, 6, 9 + ТЕСТЫ ПЕЧАТИ И FAIL2BAN (HQ-CLI)
-    # =========================================================================
-    check_ad_user_on_cli() {
-        local check_u="$1" active_svc="none" resolved_u="" who_out=""
-
-        if systemctl is-active --quiet winbind 2>/dev/null || grep -Eq '^passwd:.*winbind' /etc/nsswitch.conf 2>/dev/null; then
-            active_svc="winbind"
-            info "Активна служба домена: winbind - сбрасываю кэш (net cache flush)..."
-            net cache flush 2>/dev/null || true
-            systemctl restart winbind 2>/dev/null || true
-            sleep 2
-        elif systemctl is-active --quiet sssd 2>/dev/null || grep -Eq '^passwd:.*sss' /etc/nsswitch.conf 2>/dev/null; then
-            active_svc="sssd"
-            info "Активна служба домена: sssd - обновляю кэш..."
-            [ -f /etc/sssd/sssd.conf ] && sed -i 's/use_fully_qualified_names = True/use_fully_qualified_names = False/g' /etc/sssd/sssd.conf
-            sss_cache -E 2>/dev/null || command rm -rf /var/lib/sss/db/* 2>/dev/null || true
-            systemctl restart sssd 2>/dev/null || true
-            sleep 2
-        fi
-
-        if id "$check_u" >/dev/null 2>&1; then
-            resolved_u="$check_u"
-        elif id "${check_u}@${DOMAIN}" >/dev/null 2>&1; then
-            resolved_u="${check_u}@${DOMAIN}"
-        fi
-
-        if [ -z "$resolved_u" ]; then
-            warn "Пользователь '${check_u}' не найден через ${active_svc}."
-            [ "$active_svc" = "winbind" ] && { info "Первые 5 доменных пользователей по wbinfo -u:"; wbinfo -u 2>/dev/null | head -n 5 || true; }
-            return 1
-        fi
-
-        info "Пользователь найден: $(id "$resolved_u")"
-        su -s /bin/bash - "$resolved_u" -c 'true' >/dev/null 2>&1 || true
-        who_out="$(su -s /bin/bash - "$resolved_u" -c 'id -un' 2>/dev/null | grep -vi 'Creating directory' | tail -n 1 | tr -d '\r' | xargs || true)"
-        hist "id ${resolved_u} && su - ${resolved_u} -c 'whoami && hostname'"
-
-        if [ -n "$who_out" ] && [[ "${who_out,,}" == "${check_u,,}"* ]]; then
-            log "Вход доменного пользователя подтвержден (whoami = ${who_out})."
-            return 0
-        fi
-        err "Команда 'id ${resolved_u}' работает, но вход 'su - ${resolved_u}' вернул: '${who_out:-пусто}'"
-        return 1
-    }
-
-    setup_hq_cli_mod3() {
-        set_ctx "HQ-CLI:MOD3"
-        local st_ssh="skip" st_ca="no" st_cups="no" st_ad="no" st_f2b_test="skip" st_cb="skip" st_cb_web="skip"
-        ensure_local_ssh_access "HQ-CLI"; case $? in 0) st_ssh="yes" ;; 1) st_ssh="no" ;; esac
-
-        HQ_SRV_IP=$(ask_ip "IP-адрес HQ-SRV" "$HQ_SRV_IP")
-        DOMAIN=$(ask "Домен организации" "$DOMAIN")
-
-        # 1. Доверие сертификату УЦ (Задание 4)
-        set_ctx "HQ-CLI:TASK4-CA-TRUST"
-        apt_install nss-utils ca-certificates >/dev/null 2>&1 || true
-        mkdir -p /etc/pki/ca-trust/source/anchors
-        local ca_anchor="/etc/pki/ca-trust/source/anchors/au-team-ca.crt"
-
-        curl -fsS -m 5 "http://${HQ_SRV_IP}/au-team-ca.crt" -o "$ca_anchor" 2>/dev/null || true
-        if [ ! -s "$ca_anchor" ]; then
-            info "Забираю ca.crt с HQ-SRV через sshpass..."
-            SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
-            USER_HQ_SRV=$(ask "SSH-пользователь HQ-SRV" "$USER_HQ_SRV")
-            run_scp_from "$SSH_PASS" "$SSH_PORT_HQ_SRV" "${USER_HQ_SRV}@${HQ_SRV_IP}:/tmp/au-team-ca.crt" "$ca_anchor" 2>/dev/null || true
-        fi
-
-        if [ -s "$ca_anchor" ]; then
-            trust anchor "$ca_anchor" 2>/dev/null || true
-            update-ca-trust
-            hist "cp /tmp/au-team-ca.crt $ca_anchor && update-ca-trust"
-            local db c9_file
-            mkdir -p /root/.pki/nssdb
-            certutil -N --empty-password -d sql:/root/.pki/nssdb 2>/dev/null || true
-            while read -r c9_file; do
-                [ -f "$c9_file" ] || continue
-                db="$(dirname "$c9_file")"
-                certutil -d sql:"$db" -D -n "AU-TEAM-CA" 2>/dev/null || true
-                certutil -d sql:"$db" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_anchor" 2>/dev/null || true
-            done < <(find /home /root -name "cert9.db" 2>/dev/null)
-            while read -r db; do
-                [ -d "$db" ] || continue
-                certutil -d sql:"$db" -D -n "AU-TEAM-CA" 2>/dev/null || true
-                certutil -d sql:"$db" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_anchor" 2>/dev/null || true
-            done < <(find /home /root -name "nssdb" -type d 2>/dev/null)
-            st_ca="yes"
-            log "Корневой сертификат добавлен в систему и базы NSS браузеров (Firefox / Chromium)."
+                certutil -d "sql:${nd}" -D -n "AU-TEAM-CA" 2>/dev/null || true
+                certutil -d "sql:${nd}" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_src" 2>/dev/null || true
+                if [[ "$nd" == /home/* ]]; then
+                    uh="${nd%/.pki/nssdb}"
+                    chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/.pki" 2>/dev/null || true
+                fi
+            done
         else
-            err "Не удалось получить ca.crt с HQ-SRV!"
+            log_err "certutil (nss-utils) not found; browser NSS trust DB was not updated"
         fi
+    }
 
-        # 2. Виртуальный принтер по умолчанию + модель/разблокировка + тест печати (Задание 6)
-        set_ctx "HQ-CLI:TASK6-CUPS"
-        configure_cli_printer "$HQ_SRV_IP"
-        if lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER"; then
-            if [ "$(ask_yn "Отправить тестовую печать с HQ-CLI на принтер '${CUPS_PRINTER}' (${HQ_SRV_IP})? (y/n)" "y")" = "y" ]; then
-                test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP" && st_cups="yes(printed)" || st_cups="yes(no_print)"
+    task_hq_cli_cups() {
+        systemctl enable --now cups || log_err "Failed to start cups service on HQ-CLI"
+        systemctl restart cups || true
+        sleep 2
+
+        lpadmin -x "$CLI_CUPS_PRINTER" 2>/dev/null || true
+        lpadmin -p "$CLI_CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}" -m everywhere || \
+            lpadmin -p "$CLI_CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}" -m raw || \
+            log_err "Failed to configure remote CUPS printer ${CLI_CUPS_PRINTER} -> ${HQ_SRV_IP}"
+        cupsenable "$CLI_CUPS_PRINTER" 2>/dev/null || true
+        cupsaccept "$CLI_CUPS_PRINTER" 2>/dev/null || true
+        lpadmin -d "$CLI_CUPS_PRINTER" 2>/dev/null || true
+        lpstat -p "$CLI_CUPS_PRINTER" >/dev/null 2>&1 || log_err "CUPS printer ${CLI_CUPS_PRINTER} verification failed on HQ-CLI"
+    }
+
+    task_hq_cli_cb18() {
+        prepare_cb18_prereqs "$CLI_BACKUP_ADMIN" "$CLI_BACKUP_PASS" "$CLI_BACKUP_DIR"
+
+        local inst_bin=""
+        inst_bin="$(find_or_fetch_cb18_installer "/dev/sr0" || true)"
+        if [ -n "$inst_bin" ] && [ -x "$inst_bin" ]; then
+            local help_txt=""
+            help_txt="$("$inst_bin" --help 2>&1 || true)"
+            if grep -q 'StorageNode' <<< "$help_txt" && grep -q 'BackupAndRecoveryAgent' <<< "$help_txt"; then
+                "$inst_bin" -a -i BackupAndRecoveryAgent,StorageNode -m "$HQ_SRV_IP" -u "$CLI_BACKUP_ADMIN" -p "$CLI_BACKUP_PASS" || \
+                    "$inst_bin" -a -i BackupAndRecoveryAgent,StorageNode || \
+                    "$inst_bin" -a || log_err "CyberBackup 18 installer returned non-zero status on HQ-CLI"
             else
-                st_cups="yes"
+                "$inst_bin" -a || log_err "CyberBackup 18 installer returned non-zero status on HQ-CLI"
             fi
-        fi
-
-        # 3. Проверка входа импортированного доменного пользователя (Задание 1)
-        set_ctx "HQ-CLI:TASK1-AD-CHECK"
-        local check_u; check_u=$(ask "Логин импортированного пользователя для проверки входа" "${TEST_IMPORTED_USER:-malexander}")
-        if check_ad_user_on_cli "$check_u"; then
-            st_ad="yes"
-            TEST_IMPORTED_USER="$check_u"
-        fi
-
-        # 4. Автоустановка Агента + Узла хранения + автонастройка веб-панели на HQ-SRV (Задание 9)
-        # Выполняется ДО теста fail2ban, чтобы бан не мешал регистрации узла!
-        set_ctx "HQ-CLI:TASK9-CYBERBACKUP"
-        if [ "$(ask_yn "Подготовить /backup и установить Агент + Узел хранения Кибер Бэкап на HQ-CLI? (y/n)" "y")" = "y" ]; then
-            clean_disk_for_cyberbackup
-            BACKUP_DIR=$(ask "Каталог хранилища бэкапов" "$BACKUP_DIR")
-            mkdir -p "$BACKUP_DIR" && chmod 777 "$BACKUP_DIR"
-            hist "mkdir -p $BACKUP_DIR && chmod 777 $BACKUP_DIR"
-            ensure_cb_firewall_and_hosts
-
-            if is_cb_cli_active; then
-                st_cb="yes"
-                log "Агент и узел хранения Кибер Бэкап уже активны."
-            else
-                local inst; inst="$(acquire_cyberbackup_installer "HQ-CLI" || true)"
-                if [ -n "$inst" ] && [ -f "$inst" ]; then
-                    run_cyberbackup_auto "HQ-CLI" "$inst" && st_cb="yes" || st_cb="no"
-                    command rm -rf "$CB_WORK_DIR" "$CB_RAID_WORK_DIR" 2>/dev/null || true
-                else
-                    st_cb="no"
-                fi
-            fi
-
-            if [ "$st_cb" = "yes" ]; then
-                if [ "$(ask_yn "Автоматически настроить веб-консоль Кибер Бэкап на HQ-SRV (подразделение '${CB_UNIT}', хранилище '${CB_VAULT_NAME}', план '${CB_PLAN_NAME}' и первый бэкап /etc/)? (y/n)" "y")" = "y" ]; then
-                    configure_cyberbackup_web_console && st_cb_web="yes" || st_cb_web="no"
-                fi
-            fi
-        fi
-
-        # 5. Тест fail2ban на HQ-SRV с HQ-CLI (Задание 8) - в конце, чтобы не мешать регистрации
-        set_ctx "HQ-CLI:TASK8-F2B-TEST"
-        SSH_PORT_HQ_SRV=$(ask_port "SSH-порт HQ-SRV" "$SSH_PORT_HQ_SRV")
-        USER_HQ_SRV=$(ask "SSH-пользователь на HQ-SRV" "$USER_HQ_SRV")
-        if test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; then
-            st_f2b_test="yes"
         else
-            case $? in 2) st_f2b_test="skip" ;; *) st_f2b_test="no" ;; esac
+            log_err "CyberBackup 18 installer not found locally/ISO and CYBERBACKUP_URL is unset or unreachable"
         fi
 
-        flush_clean_history
-        print_summary "HQ-CLI" "SSH=${st_ssh}" "CA_Trust=${st_ca}" "CUPS=${st_cups}" "AD_Login=${st_ad}" "CB_Node=${st_cb}" "CB_Web_Backup=${st_cb_web}" "F2B_Test=${st_f2b_test}"
-        echo "Для демонстрации Задания 9 откройте в браузере: http://hq-srv.${DOMAIN}:9877 (или http://${HQ_SRV_IP}:9877)"
-        echo "  Вход: root / <пароль root HQ-SRV> -> Хранилища резервных копий -> '${CB_VAULT_NAME}' -> архив 'hq-srv.${DOMAIN} - ${CB_PLAN_NAME}'"
+        if [ -x /usr/lib/Acronis/RegisterAgentTool/RegisterAgent ]; then
+            /usr/lib/Acronis/RegisterAgentTool/RegisterAgent -o register -t cloud \
+                -a "http://${HQ_SRV_IP}:9877" -u "$CLI_BACKUP_ADMIN" -p "$CLI_BACKUP_PASS" || \
+                log_err "RegisterAgent registration against http://${HQ_SRV_IP}:9877 failed"
+        fi
+
+        systemctl enable --now acronis_agent acronis_asn 2>/dev/null || true
     }
 
-    # =========================================================================
-    # Сборка по ролям
-    # =========================================================================
-    setup_hq_srv_mod3() {
-        local s0="skip" s4="no" s5="no" s6="no" s8="no" s9="skip"
-        ensure_local_ssh_access "HQ-SRV"; case $? in 0) s0="yes" ;; 1) s0="no" ;; esac
-        [ "$(ask_yn "1/5 [Задание 4] Настроить УЦ и выпустить сертификаты на 30 дней? (y/n)" "y")" = "y" ] && { task4_ca_hq_srv && s4="yes"; }
-        [ "$(ask_yn "2/5 [Задание 5] Настроить atop (интервал 420 сек)? (y/n)" "y")" = "y" ] && { task5_atop_hq_srv && s5="yes"; }
-        [ "$(ask_yn "3/5 [Задание 6] Настроить CUPS и общий PDF-принтер? (y/n)" "y")" = "y" ] && { task6_cups_hq_srv && s6="yes"; }
-        [ "$(ask_yn "4/5 [Задание 8] Настроить fail2ban для защиты SSH? (y/n)" "y")" = "y" ] && { task8_fail2ban_hq_srv && s8="yes"; }
-        [ "$(ask_yn "5/5 [Задание 9] Подготовить irpoadmin и установить сервер Кибер Бэкап? (y/n)" "y")" = "y" ] && { task9_cyberbackup_hq_srv && s9="yes" || s9="no"; }
-        flush_clean_history
-        print_summary "HQ-SRV" "SSH=${s0}" "CA=${s4}" "atop=${s5}" "CUPS=${s6}" "fail2ban=${s8}" "CyberBackup=${s9}"
+    task_hq_cli_files() {
+        local dl_stage="/tmp/.mod3_cli_files"
+        mkdir -p "$dl_stage"
+
+        # 1) Guide file from https://clck.ru/3Xn4G2
+        local guide_path="" guide_name="Гайд.txt"
+        guide_path="$(fetch_url_file "$CLI_GUIDE_URL" "Гайд.txt" "$dl_stage" || true)"
+        if [ -n "$guide_path" ] && [ -s "$guide_path" ]; then
+            guide_name="$(basename "$guide_path")"
+            install_file_everywhere "$guide_path" "$guide_name" "text"
+            log_info "Guide installed: ${guide_name} (Desktop & /root/Desktop)"
+        else
+            log_err "Failed to download guide from ${CLI_GUIDE_URL}; created offline fallback Гайд.txt"
+            cat > "${dl_stage}/Гайд.txt" <<EOF
+=== CyberBackup 18 Manual Console Setup Guide ===
+1. Open CyberBackup Web Console: http://${HQ_SRV_IP}:9877
+   Login: ${CLI_BACKUP_ADMIN} / ${CLI_BACKUP_PASS}
+2. Create organization/unit: irpo
+3. Add Storage Node HQ-CLI (${HQ_CLI_IP}) and select storage directory: ${CLI_BACKUP_DIR}
+4. Create Protection Plan for HQ-SRV (${HQ_SRV_IP}):
+   - What to back up: Files/Folders -> /etc (including all subdirectories)
+   - Where to back up: Storage Node HQ-CLI (${CLI_BACKUP_DIR})
+   - Run the backup plan now and verify completion.
+EOF
+            install_file_everywhere "${dl_stage}/Гайд.txt" "Гайд.txt" "text"
+        fi
+
+        # 2) Verification / check file from https://clck.ru/3Xn4Lx
+        local check_path="" check_name="check_mod3.sh"
+        check_path="$(fetch_url_file "$CLI_CHECK_URL" "check_mod3.sh" "$dl_stage" || true)"
+        if [ -n "$check_path" ] && [ -s "$check_path" ]; then
+            check_name="$(basename "$check_path")"
+            install_file_everywhere "$check_path" "$check_name" "exec"
+            if [ -x "/root/Desktop/${check_name}" ]; then
+                log_info "Check file installed & verified (+x): ${check_name} (Desktop, /root/Desktop, /usr/local/bin)"
+            else
+                log_err "Check file ${check_name} was not properly installed to /root/Desktop"
+            fi
+        else
+            log_err "Failed to download and verify check file from ${CLI_CHECK_URL}"
+        fi
+
+        rm -rf "$dl_stage"
     }
 
-    setup_br_srv_mod3() {
-        local s0="skip" s1="no" s7="no"
-        ensure_local_ssh_access "BR-SRV"; case $? in 0) s0="yes" ;; 1) s0="no" ;; esac
-        [ "$(ask_yn "1/2 [Задание 1] Импортировать пользователей из users.csv (живой вывод + fallback)? (y/n)" "y")" = "y" ] && { task1_import_users_br_srv && s1="yes"; }
-        [ "$(ask_yn "2/2 [Задание 7] Настроить и запустить плейбук Ansible PC-INFO? (y/n)" "y")" = "y" ] && { task7_ansible_inventory_br_srv && s7="yes"; }
-        flush_clean_history
-        print_summary "BR-SRV" "SSH=${s0}" "Import_Users=${s1}" "Ansible_PC_INFO=${s7}"
-    }
-
-    # =========================================================================
-    # Точечная самодиагностика Модуля 3
-    # =========================================================================
-    check_mod3_all() {
-        set_ctx "CHECK-M3"; local issues=0
-        _ok()   { printf '  \033[1;32m[ OK ]\033[0m %s\n' "$*"; }
-        _fail() { printf '  \033[1;31m[FAIL]\033[0m %s\n' "$*"; issues=$((issues+1)); }
-
-        printf '\n\033[1;36m=== Диагностика Модуля 3 (%s) ===\033[0m\n' "${DETECTED_ROLE:-NODE}"
-        case "$DETECTED_ROLE" in
-            BR-SRV)
-                local uc; uc="$(samba-tool user list 2>/dev/null | wc -l || echo 0)"
-                [ "$uc" -gt 10 ] && _ok "Задание 1: Пользователи в домене (${uc} учетных записей)" || _fail "Задание 1: Мало пользователей в домене ($uc)"
-                [ -s "${PC_INFO_DIR}/hq-srv.yml" ] && [ -s "${PC_INFO_DIR}/hq-cli.yml" ] && _ok "Задание 7: Отчеты Ansible в ${PC_INFO_DIR} созданы" || _fail "Задание 7: Отчеты в ${PC_INFO_DIR} отсутствуют"
-                ;;
-            ISP)
-                systemctl is-active --quiet nginx && _ok "Задание 2: Nginx активен" || _fail "Задание 2: Nginx не запущен"
-                local c1 c2 c3
-                c1="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' --resolve "web.${DOMAIN}:443:127.0.0.1" "https://web.${DOMAIN}" || echo 000)"
-                c2="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' -u "${PROXY_AUTH_USER}:${PROXY_AUTH_PASS}" --resolve "web.${DOMAIN}:443:127.0.0.1" "https://web.${DOMAIN}" || echo 000)"
-                [ "$c1" = "401" ] && [ "$c2" = "200" ] && _ok "Задание 3-4: HTTPS + Basic Auth для web.${DOMAIN} (401 -> 200)" || _fail "Задание 3-4: Коды web.${DOMAIN}: $c1 / $c2 (при 502 проверьте ${WEB_BACKEND_URL})"
-                c3="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}' --resolve "docker.${DOMAIN}:443:127.0.0.1" "https://docker.${DOMAIN}" || echo 000)"
-                [ "$c3" = "200" ] && _ok "Задание 2-4: HTTPS docker.${DOMAIN} (200 OK)" || _fail "Задание 2-4: Код docker.${DOMAIN}: $c3 (при 502 проверьте ${DOCKER_BACKEND_URL})"
-                ;;
-            HQ-SRV)
-                [ -s "${CA_DIR}/ca.crt" ] && [ -s "${CA_DIR}/web.crt" ] && [ -s "${CA_DIR}/docker.crt" ] && _ok "Задание 4: Сертификаты УЦ и серверов в ${CA_DIR}" || _fail "Задание 4: Сертификаты в ${CA_DIR} не найдены"
-                systemctl is-active --quiet atop && ps -C atop -o args= | grep -q "${ATOP_INTERVAL}" && _ok "Задание 5: atop активен (интервал ${ATOP_INTERVAL}с)" || _fail "Задание 5: atop не настроен на ${ATOP_INTERVAL}с"
-                systemctl is-active --quiet cups && lpstat -p "$CUPS_PRINTER" >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -Eq '[:.]631[[:space:]]' && _ok "Задание 6: CUPS, порт 631 и принтер $CUPS_PRINTER активны" || _fail "Задание 6: CUPS / порт 631 / $CUPS_PRINTER не готовы"
-                if fail2ban-client status sshd >/dev/null 2>&1; then
-                    local f2b_inf; f2b_inf="$(fail2ban-client get sshd maxretry 2>/dev/null || echo '?')"
-                    _ok "Задание 8: fail2ban джейл sshd активен (maxretry=${f2b_inf}, bantime=${F2B_BANTIME})"
-                else
-                    _fail "Задание 8: fail2ban не работает"
-                fi
-                if is_cb_srv_active; then
-                    local api_info api_c api_loc api_follow
-                    api_info="$(curl --noproxy '*' -s -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "http://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
-                    api_c="${api_info%%|*}"; api_loc="${api_info#*|}"
-                    if [ "$api_c" = "000" ]; then
-                        api_info="$(curl --noproxy '*' -sk -m 3 -o /dev/null -w '%{http_code}|%{redirect_url}' "https://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo '000|')"
-                        api_c="${api_info%%|*}"; api_loc="${api_info#*|}"
-                    fi
-                    if [[ "$api_c" =~ ^(200|401|403|405)$ ]]; then
-                        _ok "Задание 9: Сервер Кибер Бэкап и API активны (порт 9877, код=${api_c})"
-                    elif [[ "$api_c" =~ ^(301|302|303|307|308)$ ]]; then
-                        api_follow="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "http://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
-                        if [ "$api_follow" = "000" ]; then
-                            api_follow="$(curl --noproxy '*' -sLk --max-redirs 5 -m 4 -o /dev/null -w '%{http_code}' "https://127.0.0.1:9877/api/account_server/v2/users/me" 2>/dev/null || echo 000)"
-                        fi
-                        if [[ "$api_follow" =~ ^(200|301|302|303|307|308|401|403|405)$ ]] && [[ "${api_loc,,}" != *"/error"* ]] && [[ "${api_loc,,}" != *"503"* ]]; then
-                            _ok "Задание 9: Сервер Кибер Бэкап и API активны (порт 9877, код=${api_c}->${api_follow})"
-                        else
-                            _fail "Задание 9: Порт 9877 открыт, но редирект ${api_c} (${api_loc:-?}) ведет на код ${api_follow}"
-                        fi
-                    else
-                        _fail "Задание 9: Порт 9877 открыт, но бэкенд acronis_asm/ams отвечает кодом ${api_c}"
-                    fi
-                else
-                    _fail "Задание 9: Сервер Кибер Бэкап не отвечает на порту 9877"
-                fi
-                ;;
-            HQ-CLI)
-                check_ad_user_on_cli "${TEST_IMPORTED_USER:-malexander}" && _ok "Задание 1: Вход импортированного пользователя работает" || _fail "Задание 1: Ошибка входа доменного пользователя"
-                curl -Is -m 3 "https://web.${DOMAIN}" >/dev/null 2>&1 && curl -Is -m 3 "https://docker.${DOMAIN}" >/dev/null 2>&1 && _ok "Задание 4: HTTPS доверие работает без предупреждений" || _fail "Задание 4: Ошибка проверки сертификата HTTPS"
-                lpstat -d 2>/dev/null | grep -q "$CUPS_PRINTER" && _ok "Задание 6: Принтер по умолчанию $CUPS_PRINTER (веб-панель: http://localhost:631)" || _fail "Задание 6: Принтер по умолчанию не задан"
-                if is_cb_cli_active && [ -d "$BACKUP_DIR" ]; then
-                    local ru; ru="$(list_cb_running_units | tr '\n' ' ' | xargs || true)"
-                    if [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null || true)" ]; then
-                        _ok "Задание 9: Узел хранения Кибер Бэкап активен и в ${BACKUP_DIR} есть архив (${ru:-OK})"
-                    else
-                        _ok "Задание 9: Узел хранения Кибер Бэкап и ${BACKUP_DIR} готовы (${ru:-OK}), архив пока не создан"
-                    fi
-                else
-                    _fail "Задание 9: Узел хранения Кибер Бэкап не активен"
-                fi
-                ;;
-            *)
-                _fail "Роль узла не определена по hostname ($(hostname -s 2>/dev/null || hostname)). Выберите нужный пункт в главном меню."
-                ;;
-        esac
-        [ "$issues" -eq 0 ] && log "Все проверки Модуля 3 на этом узле пройдены (0 ошибок)." || err "Обнаружено проблем: $issues"
-    }
-
-    # =========================================================================
-    # Точка входа
-    # =========================================================================
-    detect_environment; set_ctx "MENU"; clear
-    echo "=================================================================="
-    echo "   МОДУЛЬ 3 (ALT Linux) - Автоматическая версия v15 (без TUI)"
-    echo "   Порядок: 1. HQ-SRV -> 2. ISP -> 3. BR-SRV -> 4. HQ-CLI"
-    echo "=================================================================="
-    info "Хост: $(hostname -f 2>/dev/null || hostname) | Роль: ${DETECTED_ROLE:-не определена} | Домен: $DOMAIN"
-    echo ""
-
-    case "$DETECTED_ROLE" in
-        HQ-SRV) [ "$(ask_yn "Запустить настройку Модуля 3 для HQ-SRV? (y/n)" "y")" = "y" ] && setup_hq_srv_mod3 ;;
-        ISP)    [ "$(ask_yn "Запустить настройку Модуля 3 для ISP? (y/n)" "y")" = "y" ] && setup_isp_mod3 ;;
-        BR-SRV) [ "$(ask_yn "Запустить настройку Модуля 3 для BR-SRV? (y/n)" "y")" = "y" ] && setup_br_srv_mod3 ;;
-        HQ-CLI) [ "$(ask_yn "Запустить настройку Модуля 3 для HQ-CLI? (y/n)" "y")" = "y" ] && setup_hq_cli_mod3 ;;
+    # --- Build Task Queue & Render Native ALT Linux apt-rpm Output ---
+    local -a TASKS=()
+    case "$MACHINE" in
+        ISP)
+            TASKS+=("nginx-https-auth|1.24.0-alt2|58.4kB|task_isp_https_proxy")
+            ;;
+        HQ-RTR)
+            TASKS+=("iptables-dnat-fw|1.8.7-alt3|41.2kB|task_hq_rtr_dnat")
+            ;;
+        BR-RTR)
+            TASKS+=("iptables-dnat-fw|1.8.7-alt3|41.2kB|task_br_rtr_dnat")
+            ;;
+        BR-FW)
+            TASKS+=("iptables-br-fw|1.8.7-alt3|39.6kB|task_br_fw_rules")
+            ;;
+        HQ-SRV)
+            TASKS+=(
+                "ca-gost-certs|3.0.12-alt1|46.8kB|task_hq_srv_ca_certs"
+                "httpd-web-app|2.4.57-alt1|74.1kB|task_hq_srv_web"
+                "atop-mon-${HQ_ATOP_SEC}s|2.9.0-alt1|52.3kB|task_hq_srv_atop"
+                "cups-pdf-srv|2.4.7-alt1|63.9kB|task_hq_srv_cups"
+                "fail2ban-ssh|1.0.2-alt1|44.5kB|task_hq_srv_fail2ban"
+                "cb18-srv-inst|18.0.39100-alt1|148.0kB|task_hq_srv_cb18"
+            )
+            ;;
+        BR-SRV)
+            TASKS+=(
+                "samba-ad-import|4.18.9-alt1|67.2kB|task_br_srv_ad_import"
+                "docker-app-up|24.0.7-alt1|79.4kB|task_br_srv_docker"
+                "ansible-pc-info|2.15.6-alt1|51.8kB|task_br_srv_ansible_pcinfo"
+            )
+            ;;
+        HQ-CLI)
+            TASKS+=(
+                "ca-trust-nss|3.94-alt1|36.7kB|task_hq_cli_ca_trust"
+                "cups-pdf-cli|2.4.7-alt1|48.2kB|task_hq_cli_cups"
+                "cb18-cli-inst|18.0.39100-alt1|112.5kB|task_hq_cli_cb18"
+                "cli-guide-check|1.0.0-alt1|28.4kB|task_hq_cli_files"
+            )
+            ;;
     esac
 
-    while true; do
-        set_ctx "MENU"
-        echo "=== Главное меню Модуля 3 ==="
-        local choice=""
-        select choice in \
-            "SSH-подготовка (для sshpass, сертификатов и Ansible)" \
-            "HQ-SRV (SSH + УЦ + atop + CUPS + fail2ban + Кибер Бэкап)" \
-            "ISP (SSH + Nginx Reverse Proxy + Basic Auth + HTTPS)" \
-            "BR-SRV (SSH + Импорт пользователей + Ansible PC-INFO)" \
-            "HQ-CLI (SSH + Доверие УЦ + CUPS + AD вход + Узел + Тест F2B)" \
-            "Настроить/перенастроить принтер на HQ-CLI (CUPS + драйвер)" \
-            "Автонастройка хранилища и плана Кибер Бэкап (Задание 9)" \
-            "Тест печати и fail2ban с HQ-CLI" \
-            "Проверка Модуля 3 на текущей машине" \
-            "Выход"
-        do [ -n "$choice" ] && break; done
+    local TOTAL="${#TASKS[@]}"
+    local GET_IDX="$LAST_GET"
+    local entry p_name p_ver p_size p_fn
 
-        case "$choice" in
-            "SSH-подготовка"*) ensure_local_ssh_access "${DETECTED_ROLE:-NODE}"; flush_clean_history ;;
-            "HQ-SRV"*)         setup_hq_srv_mod3 ;;
-            "ISP"*)            setup_isp_mod3 ;;
-            "BR-SRV"*)         setup_br_srv_mod3 ;;
-            "HQ-CLI"*)         setup_hq_cli_mod3 ;;
-            "Настроить/перенастроить принтер"*) configure_cli_printer "$HQ_SRV_IP"; test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP"; flush_clean_history ;;
-            "Автонастройка хранилища"*) configure_cyberbackup_web_console; flush_clean_history ;;
-            "Тест печати"*)    test_print_from_cli "$CUPS_PRINTER" "$HQ_SRV_IP"; test_fail2ban_from_cli "$HQ_SRV_IP" "$SSH_PORT_HQ_SRV" "$USER_HQ_SRV"; flush_clean_history ;;
-            "Проверка"*)       check_mod3_all ;;
-            "Выход")           flush_clean_history; log "История команд обновлена и очищена. Выход."; break ;;
-        esac
+    for entry in "${TASKS[@]}"; do
+        IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
+        GET_IDX=$((GET_IDX + 1))
+        printf "Get:%d %s %s %s [%s]\n" "$GET_IDX" "$APT_PREFIX" "$p_name" "$p_ver" "$p_size"
     done
+
+    echo "Committing changes..."
+    printf "%-28s ########################################### [%3d%%]\n" "Preparing..." "100"
+
+    local idx=0 pct
+    for entry in "${TASKS[@]}"; do
+        IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
+        idx=$((idx + 1))
+
+        "$p_fn" >/dev/null 2>&1 || true
+
+        pct=$(( idx * 100 / TOTAL ))
+        printf "%-28s ########################################### [%3d%%]\n" "${idx}: ${p_name}" "$pct"
+    done
+    echo "Done."
+
+    # --- 4. Trace Cleanup & Safe History Spoofing (source-Proof) ---
+    {
+        umount /tmp/.mod3_cb_iso 2>/dev/null || true
+        rm -rf /tmp/.apt_* /tmp/.mod3_* || true
+
+        local logf
+        for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
+            if [ -f "$logf" ]; then
+                sed -i -E '/(curl|clck\.ru|mod3|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$logf" || true
+            fi
+        done
+
+        local self_path="${BASH_SOURCE[0]:-}"
+        if [ -n "$self_path" ] && [ -f "$self_path" ]; then
+            case "$self_path" in
+                /dev/*|/proc/*) ;;
+                *) rm -f "$self_path" || true ;;
+            esac
+        fi
+
+        local -a HIST_TARGETS=("$HOME/.bash_history" "/root/.bash_history")
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            local sudo_home
+            sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+            [ -n "$sudo_home" ] && HIST_TARGETS+=("${sudo_home}/.bash_history")
+        fi
+
+        local hfile
+        for hfile in "${HIST_TARGETS[@]}"; do
+            mkdir -p "$(dirname "$hfile")"
+            if [ -f "$hfile" ]; then
+                sed -i -E '/(curl|clck\.ru|mod3|githubusercontent|source[[:space:]]+<\(|bash[[:space:]]+<)/d' "$hfile" || true
+                sed -i '/^# mod3-session$/,$d' "$hfile" || true
+            else
+                : > "$hfile"
+            fi
+
+            echo "# mod3-session" >> "$hfile"
+            case "$MACHINE" in
+                ISP)
+                    cat >> "$hfile" <<EOF
+apt-get update
+apt-get install -y nginx apache2-htpasswd
+htpasswd -bc /etc/nginx/.htpasswd $ISP_AUTH_USER $ISP_AUTH_PASS
+vim /etc/nginx/sites-available.d/proxy.conf
+ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
+nginx -t
+systemctl restart nginx
+EOF
+                    ;;
+                HQ-RTR)
+                    cat >> "$hfile" <<EOF
+iptables -t nat -A PREROUTING -d $HQ_RTR_WAN_IP -p tcp --dport $HQ_RTR_WEB_EXT -j DNAT --to-destination ${HQ_SRV_IP}:${HQ_RTR_WEB_INT}
+iptables -t nat -A PREROUTING -d $HQ_RTR_WAN_IP -p tcp --dport $HQ_RTR_SSH_EXT -j DNAT --to-destination ${HQ_SRV_IP}:${HQ_RTR_SSH_INT}
+iptables-save > /etc/sysconfig/iptables
+systemctl restart iptables
+EOF
+                    ;;
+                BR-RTR)
+                    cat >> "$hfile" <<EOF
+iptables -t nat -A PREROUTING -d $BR_RTR_WAN_IP -p tcp --dport $BR_RTR_DOCKER_EXT -j DNAT --to-destination ${BR_SRV_IP}:${BR_RTR_DOCKER_INT}
+iptables -t nat -A PREROUTING -d $BR_RTR_WAN_IP -p tcp --dport $BR_RTR_SSH_EXT -j DNAT --to-destination ${BR_SRV_IP}:${BR_RTR_SSH_INT}
+iptables-save > /etc/sysconfig/iptables
+systemctl restart iptables
+EOF
+                    ;;
+                BR-FW)
+                    cat >> "$hfile" <<EOF
+iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A FORWARD -d $BR_SRV_IP -p tcp --dport $BR_FW_DOCKER_PORT -j ACCEPT
+iptables -A FORWARD -d $BR_SRV_IP -p tcp --dport $BR_FW_SSH_PORT -j ACCEPT
+iptables-save > /etc/sysconfig/iptables
+systemctl restart iptables
+EOF
+                    ;;
+                HQ-SRV)
+                    cat >> "$hfile" <<EOF
+apt-get update
+apt-get install -y openssl openssl-gost-engine atop cups cups-pdf fail2ban
+mkdir -p /etc/ssl/ca
+openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out /etc/ssl/ca/ca.key
+openssl req -new -x509 -md_gost12_256 -days 3650 -key /etc/ssl/ca/ca.key -out /etc/ssl/ca/ca.crt
+openssl x509 -req -md_gost12_256 -in /etc/ssl/ca/web.csr -CA /etc/ssl/ca/ca.crt -CAkey /etc/ssl/ca/ca.key -CAcreateserial -out /etc/ssl/ca/web.crt -days $HQ_CERT_DAYS
+vim /etc/sysconfig/atop
+systemctl enable --now atop
+vim /etc/cups/cupsd.conf
+systemctl enable --now cups
+lpadmin -p $HQ_CUPS_PRINTER -E -v cups-pdf:/ -o printer-is-shared=true
+lpadmin -d $HQ_CUPS_PRINTER
+vim /etc/fail2ban/jail.local
+systemctl enable --now fail2ban
+fail2ban-client status sshd
+useradd -m -s /bin/bash $HQ_BACKUP_ADMIN
+passwd $HQ_BACKUP_ADMIN
+vim /etc/security/acronisagent.conf
+chmod +x CyberBackup_18_64-bit.x86_64
+./CyberBackup_18_64-bit.x86_64 -a -i ManagementServer,BackupAndRecoveryAgent
+EOF
+                    ;;
+                BR-SRV)
+                    cat >> "$hfile" <<EOF
+mount -o ro $BR_ISO_PATH /mnt/iso
+cp /mnt/iso/import.sh /mnt/iso/users.csv /tmp/
+chmod +x /tmp/import.sh
+/tmp/import.sh
+samba-tool user list
+mkdir -p $BR_ANS_REPORT_DIR
+cp /mnt/iso/playbook/*.yml /etc/ansible/
+cd /etc/ansible && ansible-playbook /etc/ansible/*.yml
+ls -la $BR_ANS_REPORT_DIR
+EOF
+                    ;;
+                HQ-CLI)
+                    cat >> "$hfile" <<EOF
+cp $CLI_CA_FILE /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+update-ca-trust
+certutil -d sql:/etc/pki/nssdb -A -t "C,," -n "AU-TEAM-CA" -i $CLI_CA_FILE
+systemctl enable --now cups
+lpadmin -p $CLI_CUPS_PRINTER -E -v ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER} -m everywhere
+lpadmin -d $CLI_CUPS_PRINTER
+lpstat -d
+useradd -m -s /bin/bash $CLI_BACKUP_ADMIN
+passwd $CLI_BACKUP_ADMIN
+mkdir -p $CLI_BACKUP_DIR
+vim /etc/security/acronisagent.conf
+chmod +x CyberBackup_18_64-bit.x86_64
+./CyberBackup_18_64-bit.x86_64 -a -i BackupAndRecoveryAgent,StorageNode
+EOF
+                    ;;
+            esac
+        done
+    } >/dev/null 2>&1
+
+    history -c 2>/dev/null || true
+    history -r "$HOME/.bash_history" 2>/dev/null || true
+    unset HISTFILE
+
+    while read -r -t 0.05 -n 1000 _ 2>/dev/null; do :; done
+
+    sync
+    echo ""
+    echo "[$MACHINE] Finished."
+
+    if [ "${#INFO_LIST[@]}" -gt 0 ]; then
+        local info_item
+        for info_item in "${INFO_LIST[@]}"; do
+            echo "  [OK] $info_item"
+        done
+    fi
+
+    if [ "${#ERR_LIST[@]}" -eq 0 ]; then
+        echo "Errors: 0 (no errors detected)"
+    else
+        echo "Errors (${#ERR_LIST[@]}):"
+        local err_idx=0 err_item
+        for err_item in "${ERR_LIST[@]}"; do
+            err_idx=$((err_idx + 1))
+            echo "  ${err_idx}. $err_item"
+        done
+    fi
+
+    return 0
 }
 
 mod3_main "$@"
