@@ -5,7 +5,7 @@
 mod3_main() {
     set -u
     set +m
-    trap 'set +u' RETURN
+    trap 'set +u' RETURNhttps://github.com/p-q1/n3/blob/main/f.sh
 
     if [ "$EUID" -ne 0 ]; then
         echo "Error: root privileges are required (run 'su -' first)."
@@ -14,7 +14,7 @@ mod3_main() {
 
     # Default CyberBackup 19 installer URL (PRESERVED - used automatically if not found in any ISO or local folder)
     local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
-    local CB_GUIDE_URL="<PLACEHOLDER_URL/Гайд.txt>"
+    local CB_GUIDE_URL="<https://clck.ru/3XoCvY>"
 
     # --- Read-Only Local Inspection & Network Math Helpers ---
     ip_to_int() {
