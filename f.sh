@@ -1592,7 +1592,7 @@ EOF
         return 0
     }
 
-    # Task 3.5: atop on HQ-SRV with 7-minute (420 seconds) interval (matches original script + non-blocking fallback)
+    # Task 3.5: atop on HQ-SRV with 7-minute (420 seconds) interval
     task_hq_srv_atop() {
         fast_apt_install atop
         mkdir -p /var/log/atop /etc/sysconfig /etc/default
@@ -1600,7 +1600,10 @@ EOF
         # Remove leftover custom systemd drop-in from previous runs if present
         rm -rf /etc/systemd/system/atop.service.d 2>/dev/null || true
 
-        cat > /etc/default/atop <<EOF " "s/^(LOG)?INTERVAL="[0-9]+/\1INTERVAL=${HQ_ATOP_INTERVAL}/" -E -f -i /etc/default/atop /etc/sysconfig/atop /usr/share/atop/atop.daily 2 EOF LOGGENERATIONS="28" LOGINTERVAL="${HQ_ATOP_INTERVAL}" LOGOPTS LOGPATH="/var/log/atop" [ ]; cp if sed then>/dev/null || true
+        cat > /etc/default/atop <<EOF -f /etc/default/atop /etc/sysconfig/atop 2 EOF LOGGENERATIONS="28" LOGINTERVAL="${HQ_ATOP_INTERVAL}" LOGOPTS LOGPATH="/var/log/atop" cp>/dev/null || true
+
+        if [ -f /usr/share/atop/atop.daily ]; then
+            sed -i -E "s/^(LOG)?INTERVAL=[0-9]+/\1INTERVAL=${HQ_ATOP_INTERVAL}/" /usr/share/atop/atop.daily 2>/dev/null || true
         fi
 
         timeout -k 2 8 systemctl daemon-reload </dev/null >/dev/null 2>&1 || true
@@ -1804,7 +1807,7 @@ EOF
         sshpass -p "$HQ_CLI_SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=5 -i "${bkp_key}.pub" -p "$HQ_CLI_SSH_PORT" "${HQ_CLI_SSH_USER}@${HQ_CLI_IP}" >/dev/null 2>&1 || true
 
-        cat > /usr/local/sbin/au-backup-run.sh <<EOF "\$STAGE" #!/bin/bash +%Y%m%d_%H%M%S) -czpf -e /etc 2 SHA_FILE="\${STAGE}.sha256" STAGE="/tmp/hq_srv_etc_\${TS}.tar.gz" TS="\$(date" set tar>/dev/null || true
+        cat > /usr/local/sbin/au-backup-run.sh <<EOF "\$STAGE" #!/bin/bash -czpf -e /etc 2 SHA_FILE="\${STAGE}.sha256" STAGE="/tmp/hq_srv_etc_\${TS}.tar.gz" TS="\$(date +%Y%m%d_%H%M%S)" set tar>/dev/null || true
 sha256sum "\$STAGE" > "\$SHA_FILE"
 
 ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i "${bkp_key}" -p "${HQ_CLI_SSH_PORT}" "${HQ_CLI_SSH_USER}@${HQ_CLI_IP}" \
@@ -1907,7 +1910,7 @@ EOF
         chown root:_nginx /etc/nginx/.htpasswd 2>/dev/null || chown root:nginx /etc/nginx/.htpasswd 2>/dev/null || true
         chmod 640 /etc/nginx/.htpasswd
 
-        cat > /etc/nginx/sites-available.d/proxy.conf <<EOF ! "Restricted ${ssl_dir}/docker.${DOMAIN}.crt; ${ssl_dir}/docker.${DOMAIN}.key; ${ssl_dir}/web.${DOMAIN}.crt; ${ssl_dir}/web.${DOMAIN}.key; && '/http[[:space:]]*{/a 'sites-enabled\.d' -f -i -q -sf -t / /etc/nginx/.htpasswd; /etc/nginx/nginx.conf /etc/nginx/nginx.conf; /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/sites-enabled.d/proxy.conf 1.1; 301 443 443; 80; Access"; EOF Host TLSv1.2 TLSv1.3; X-Forwarded-For X-Forwarded-Host X-Forwarded-Port X-Forwarded-Proto X-Real-IP [ \ \$http_host; \$proxy_add_x_forwarded_for; \$remote_addr; ] auth_basic auth_basic_user_file docker.${DOMAIN}; fi grep http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT}; http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT}; https://\$1\$2; https://\$host\$request_uri; https; if include listen ln location nginx proxy_http_version proxy_pass proxy_redirect proxy_set_header return sed server server_name ssl; ssl_certificate ssl_certificate_key ssl_protocols then web.${DOMAIN}; { } ~^http://([^/:]+)(?::[0-9]+)?(/.*)\$>/dev/null 2>&1; then
+        cat > /etc/nginx/sites-available.d/proxy.conf <<EOF ! "Restricted ${ssl_dir}/docker.${DOMAIN}.crt; ${ssl_dir}/docker.${DOMAIN}.key; ${ssl_dir}/web.${DOMAIN}.crt; ${ssl_dir}/web.${DOMAIN}.key; && '/http[[:space:]]*\{/a 'sites-enabled\.d' -E -f -i -q -sf -t / /etc/nginx/.htpasswd; /etc/nginx/nginx.conf /etc/nginx/nginx.conf; /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/sites-enabled.d/proxy.conf 1.1; 301 443 443; 80; Access"; EOF Host TLSv1.2 TLSv1.3; X-Forwarded-For X-Forwarded-Host X-Forwarded-Port X-Forwarded-Proto X-Real-IP [ \ \$http_host; \$proxy_add_x_forwarded_for; \$remote_addr; ] auth_basic auth_basic_user_file docker.${DOMAIN}; fi grep http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT}; http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT}; https://\$1\$2; https://\$host\$request_uri; https; if include listen ln location nginx proxy_http_version proxy_pass proxy_redirect proxy_set_header return sed server server_name ssl; ssl_certificate ssl_certificate_key ssl_protocols then web.${DOMAIN} web.${DOMAIN}; { } ~^http://([^/:]+)(?::[0-9]+)?(/.*)\$>/dev/null 2>&1; then
             TASK_ERR="nginx -t syntax check failed"
             return 1
         fi
@@ -2166,6 +2169,7 @@ PYCSV
         done
 
         cat > "${ans_dir}/ansible.cfg" <<EOF -o ControlMaster="auto" ControlPersist="60s" EOF IdentitiesOnly="yes" StrictHostKeyChecking="no" [defaults] [ssh_connection] cat deprecation_warnings="False" forks="10" gathering="smart" host_key_checking="False" interpreter_python="/usr/bin/python3" inventory="${ans_dir}/hosts" pipelining="True" ssh_args="-o" timeout="5"> "${ans_dir}/hosts" <<EOF "$add_dir" $add_dir" '*.yaml' '*.yml' '*playbook*' -iname -maxdepth -n -o -path -type 2 4 EOF [ [all:vars] [clients] [pc_info:children] [routers] [servers] [workstations:children] \( \) ]; ansible_host="${BR_RTR_WAN_IP}" ansible_port="${ANS_BR_RTR_PORT}" ansible_python_interpreter="/usr/bin/python3" ansible_ssh_private_key_file="${ans_key}" ansible_user="${ANS_BR_RTR_USER}" br-rtr clients f hq-cli hq-rtr hq-srv if iso_pb="$(find " local servers target_pb then>/dev/null | head -n 1 || true)"
+            [ -z "$iso_pb" ] && iso_pb="$(find "$add_dir" -maxdepth 4 -type f \( -iname '*.yml' -o -iname '*.yaml' \) 2>/dev/null | head -n 1 || true)"
         fi
         if [ -n "$iso_pb" ] && [ -f "$iso_pb" ]; then
             target_pb="${ans_dir}/$(basename "$iso_pb")"
@@ -2595,12 +2599,12 @@ YAML
             echo "# mod3-session" >> "$hfile"
             case "$MACHINE" in
                 ISP)
-                    cat >> "$hfile" <<EOF $ISP_WEB_LOGIN $ISP_WEB_PASS && -bc -sf -t -y /etc/nginx/.htpasswd /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf /etc/pki/ca-trust/source/anchors/au-team-ca.crt /etc/ssl/au-team/ca.crt ;; EOF HQ-RTR|BR-RTR) apache2-htpasswd apt-get cat cp htpasswd install ln nginx restart systemctl update-ca-trust vim>> "$hfile" <<EOF -L -n -t -v PREROUTING iptables iptables-save nat> /etc/sysconfig/iptables
+                    cat >> "$hfile" <<EOF ${ISP_WEB_LOGIN} ${ISP_WEB_PASS} && -bc -sf -t -y /etc/nginx/.htpasswd /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf /etc/pki/ca-trust/source/anchors/au-team-ca.crt /etc/ssl/au-team/ca.crt ;; EOF HQ-RTR|BR-RTR) apache2-htpasswd apt-get cat cp htpasswd install ln nginx restart systemctl update-ca-trust vim>> "$hfile" <<EOF -L -n -t -v iptables iptables-save nat> /etc/sysconfig/iptables
 systemctl enable --now iptables
 EOF
                     ;;
                 HQ-SRV)
-                    cat >> "$hfile" <<EOF --now -CA -CAcreateserial -CAkey -E -d -days -in -keyout -m -newkey -nodes -o -out -p -req -v -x509 -y /etc/cups/cupsd.conf /etc/fail2ban/jail.d/00-sshd.conf /etc/ssl/au-team-ca/certs/ca.crt /etc/ssl/au-team-ca/certs/web.${DOMAIN}.crt /etc/ssl/au-team-ca/certs/web.${DOMAIN}.csr /etc/ssl/au-team-ca/private/ca.key /etc/sysconfig/atop /usr/local/sbin/au-backup-run.sh 30 3650 ;; BR-SRV) EOF Virtual_PDF apt-get atop cat cups cups-pdf cups-pdf:/ enable fail2ban fail2ban-client install lpadmin openssl printer-is-shared="true" raw req rsa:2048 sshd status systemctl vim x509>> "$hfile" <<EOF $BR_ISO_PATH && -la -o -p ./import.sh /etc/ansible /etc/ansible/ /etc/ansible/PC-INFO /etc/ansible/PC-INFO/ /etc/ansible/pc_info.yml /mnt/iso /mnt/iso/import.sh /mnt/iso/playbook/*.yml /mnt/iso/users.csv /root/ad_import /root/ad_import/ ;; EOF HQ-CLI) ansible-playbook bash cat cd cp list ls mkdir mount ro samba-tool user users.csv>> "$hfile" <<EOF "AU-TEAM-Root-CA" "C,," ${CLI_BKP_DIR} -A -E -I -d -i -la -n -p -t -v /etc/pki/ca-trust/source/anchors/au-team-ca.crt /mnt/nfs/ca.crt ;; EOF Virtual_PDF certutil cp curl done esac https://docker.${DOMAIN} https://web.${DOMAIN} ipp://${HQ_SRV_IP}:631/printers/Virtual_PDF lpadmin ls mkdir sql:\$HOME/.pki/nssdb update-ca-trust }>/dev/null 2>&1
+                    cat >> "$hfile" <<EOF --now -CA -CAcreateserial -CAkey -E -d -days -in -keyout -m -newkey -nodes -o -out -p -req -v -x509 -y /etc/cups/cupsd.conf /etc/fail2ban/jail.d/00-sshd.conf /etc/ssl/au-team-ca/certs/ca.crt /etc/ssl/au-team-ca/certs/web.${DOMAIN}.crt /etc/ssl/au-team-ca/certs/web.${DOMAIN}.csr /etc/ssl/au-team-ca/private/ca.key /etc/sysconfig/atop /usr/local/sbin/au-backup-run.sh 30 3650 ;; BR-SRV) EOF Virtual_PDF apt-get atop cat cups cups-pdf cups-pdf:/ enable fail2ban fail2ban-client install lpadmin openssl printer-is-shared="true" raw req rsa:2048 sshd status systemctl vim x509>> "$hfile" <<EOF ${BR_ISO_PATH} && -la -o -p ./import.sh /etc/ansible /etc/ansible/ /etc/ansible/PC-INFO /etc/ansible/PC-INFO/ /etc/ansible/pc_info.yml /mnt/iso /mnt/iso/import.sh /mnt/iso/playbook/*.yml /mnt/iso/users.csv /root/ad_import /root/ad_import/ ;; EOF HQ-CLI) ansible-playbook bash cat cd cp list ls mkdir mount ro samba-tool user users.csv>> "$hfile" <<EOF "AU-TEAM-Root-CA" "C,," ${CLI_BKP_DIR} -A -E -I -d -i -la -n -p -t -v /etc/pki/ca-trust/source/anchors/au-team-ca.crt /mnt/nfs/ca.crt ;; EOF Virtual_PDF certutil cp curl done esac https://docker.${DOMAIN} https://web.${DOMAIN} ipp://${HQ_SRV_IP}:631/printers/Virtual_PDF lpadmin ls mkdir sql:\$HOME/.pki/nssdb update-ca-trust }>/dev/null 2>&1
 
     history -c 2>/dev/null || true
     history -r "$HOME/.bash_history" 2>/dev/null || true
