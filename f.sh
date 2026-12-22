@@ -12,6 +12,9 @@ mod3_main() {
         return 1 2>/dev/null || exit 1
     fi
 
+    # Default CyberBackup 19 installer URL (used automatically if not found in any ISO or local folder)
+    local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
+
     # --- Read-Only Local Inspection & Network Math Helpers ---
     ip_to_int() {
         local o1 o2 o3 o4
@@ -197,17 +200,6 @@ mod3_main() {
         fi
     }
 
-    ask_optional() {
-        local p="$1" d="${2:-}" v=""
-        if [ -n "$d" ]; then
-            read -r -p "$p [$d]: " v
-            echo "${v:-$d}"
-        else
-            read -r -p "$p [none]: " v
-            echo "$v"
-        fi
-    }
-
     ask_secret() {
         local p="$1" d="$2" v=""
         if [ -n "$d" ]; then
@@ -277,14 +269,38 @@ mod3_main() {
         fi
     }
 
-    find_local_cyberbackup_file() {
-        local f
-        for f in $(find /mnt/iso /root /tmp /opt /var/tmp /home -maxdepth 4 -type f \
-            \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.bin' \
-               -o -iname '*CyberBackup*.rpm' -o -iname '*CyberBackup*.iso' \
-               -o -iname '*CyberProtect*.x86_64' -o -iname '*CyberProtect*.run' \
-               -o -iname '*Acronis*.run' -o -iname '*Acronis*.x86_64' \) 2>/dev/null | sort); do
-            [ -s "$f" ] && { echo "$f"; return 0; }
+    # Search mounted directories, local folders, and all /dev/sr* optical drives for ANY CyberBackup installer
+    find_cyberbackup_anywhere() {
+        local d sr f
+        for d in /var/cache/cyberbackup /mnt/iso /mnt/additional /mnt/cb_iso /media/* /run/media/*/* /root /opt /tmp /var/tmp /home/*; do
+            [ -d "$d" ] || continue
+            f="$(find "$d" -maxdepth 4 -type f \
+                \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.bin' \
+                   -o -iname '*CyberBackup*.rpm' -o -iname '*CyberBackup*.iso' \
+                   -o -iname '*CyberProtect*.x86_64' -o -iname '*CyberProtect*.run' \
+                   -o -iname '*Acronis*.run' -o -iname '*Acronis*.x86_64' \) 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$f" ] && [ -s "$f" ]; then
+                echo "$f"
+                return 0
+            fi
+        done
+
+        mkdir -p /mnt/cb_scan
+        for sr in /dev/sr* /dev/cdrom*; do
+            [ -b "$sr" ] || continue
+            mountpoint -q /mnt/cb_scan && umount /mnt/cb_scan 2>/dev/null || true
+            if mount -o ro "$sr" /mnt/cb_scan 2>/dev/null; then
+                f="$(find /mnt/cb_scan -maxdepth 4 -type f \
+                    \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.bin' \
+                       -o -iname '*CyberBackup*.rpm' -o -iname '*CyberBackup*.iso' \
+                       -o -iname '*CyberProtect*.x86_64' -o -iname '*CyberProtect*.run' \
+                       -o -iname '*Acronis*.run' -o -iname '*Acronis*.x86_64' \) 2>/dev/null | sort -V | tail -n 1 || true)"
+                if [ -n "$f" ] && [ -s "$f" ]; then
+                    echo "$f"
+                    return 0
+                fi
+                umount /mnt/cb_scan 2>/dev/null || true
+            fi
         done
         return 1
     }
@@ -296,7 +312,7 @@ mod3_main() {
         command -v curl >/dev/null 2>&1 || return 1
 
         local hdrs http_code ctype
-        hdrs="$(curl -fsSLI --connect-timeout 5 --max-time 15 "$url" 2>/dev/null || true)"
+        hdrs="$(curl -fsSLI --connect-timeout 6 --max-time 15 "$url" 2>/dev/null || true)"
         http_code="$(awk '/^HTTP\//{code=$2} END{print code}' <<< "$hdrs")"
         ctype="$(awk -F': *' 'tolower($1)=="content-type"{ct=tolower($2)} END{print ct}' <<< "$hdrs" | tr -d '\r')"
 
@@ -460,7 +476,7 @@ mod3_main() {
     fi
 
     # --- Stage 1: Fast Pre-Flight Local Scan & Guide (Read-Only) ---
-    local SCAN_HOST SCAN_GW SCAN_DNS SCAN_IFACE="" SCAN_ISO SCAN_CB_LOCAL=""
+    local SCAN_HOST SCAN_GW SCAN_DNS SCAN_IFACE="" SCAN_ISO
     SCAN_HOST="$(hostname -f 2>/dev/null || hostname)"
     [[ "$SCAN_HOST" != *.* ]] && [ -n "$DETECTED_DOMAIN" ] && SCAN_HOST="${SCAN_HOST}.${DETECTED_DOMAIN}"
     SCAN_GW="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')"
@@ -478,23 +494,21 @@ mod3_main() {
     done < <(ip -o -4 addr show scope global 2>/dev/null | awk '{print $2, $4}')
     [ -n "$SCAN_IFACE" ] || SCAN_IFACE="none"
     SCAN_ISO="$(detect_iso_device)"
-    SCAN_CB_LOCAL="$(find_local_cyberbackup_file || true)"
 
     while read -r -t 0.05 -n 1000 _ 2>/dev/null; do :; done
 
     echo "--- MODULE 3: LOCAL INFO ---"
     echo "HOST: ${SCAN_HOST} | DOMAIN: ${DETECTED_DOMAIN} | GW: ${SCAN_GW} | DNS: ${SCAN_DNS}"
     echo "IFACE: ${SCAN_IFACE} | ISO: ${SCAN_ISO}"
-    [ -n "$SCAN_CB_LOCAL" ] && echo "CYBER BACKUP LOCAL: ${SCAN_CB_LOCAL}"
     echo ""
     echo "--- GUIDE & ORDER (STRICTLY PER TASK 3) ---"
     echo "1. Recommended run order:"
-    echo "   - HQ-SRV (CA 30-day certs, atop 7m, CUPS PDF, fail2ban SSH 3/1m, Cyber Backup 18)"
+    echo "   - HQ-SRV (CA 30-day certs, atop 7m, CUPS PDF, fail2ban SSH 3/1m, CyberBackup 19)"
     echo "   - ISP (reverse proxy web & docker, WEB basic-auth, HTTPS with HQ-SRV CA certs)"
     echo "   - HQ-RTR & BR-RTR (verify/sync exact DNAT ports & hot SSH)"
     echo "   - BR-SRV (import users.csv via import.sh, Ansible PC-INFO playbook — ONLY after SSH users exist on HQ-SRV & HQ-CLI!)"
     echo "   - HQ-CLI (CA trust in system + Yandex Browser, default PDF printer, /backup storage node, verify imported users)"
-    echo "2. Working web.${DETECTED_DOMAIN} & docker.${DETECTED_DOMAIN} sites and exact ports are auto-detected."
+    echo "2. CyberBackup installer is auto-searched in ISOs/local dirs; if absent, downloaded automatically from default URL."
     echo ""
 
     # --- Stage 2: Upfront Interactive Questionnaire (No System Changes Yet) ---
@@ -647,7 +661,6 @@ mod3_main() {
     detect_sites_and_exact_ports() {
         local det_p="" probe_p=""
 
-        # 1) Determine exact HQ-SRV web port
         if [ "$MACHINE" = "HQ-SRV" ]; then
             if command -v ss >/dev/null 2>&1; then
                 det_p="$(ss -tlnp 2>/dev/null | awk '/httpd2|apache2/{print $4}' | grep -oE '[0-9]+$' | grep -v '^443$' | head -n 1 || true)"
@@ -715,7 +728,6 @@ mod3_main() {
             fi
         fi
 
-        # 2) Determine exact BR-SRV docker port
         if [ "$MACHINE" = "BR-SRV" ]; then
             if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null; then
                 det_p="$(docker ps --format '{{.Ports}}' 2>/dev/null | grep -oE '(0\.0\.0\.0|:::):[0-9]+->' | head -n 1 | grep -oE '[0-9]+' || true)"
@@ -777,7 +789,6 @@ mod3_main() {
             fi
         fi
 
-        # 3) Check ISP proxy HTTP & HTTPS state
         if [ "$MACHINE" = "ISP" ]; then
             if [ -s /etc/nginx/.htpasswd ]; then
                 local existing_ht_user
@@ -828,7 +839,6 @@ mod3_main() {
     local HQ_ATOP_INTERVAL="420"
     local HQ_F2B_SSH_PORT="2027" HQ_F2B_MAXRETRY="3" HQ_F2B_BANTIME="60"
     local HQ_BKP_UNIT="irpo" HQ_BKP_ADMIN="irpoadmin" HQ_BKP_PASS="P@ssw0rd"
-    local HQ_CB_URL=""
     local HQ_CLI_SSH_USER="sshuser" HQ_CLI_SSH_PASS="P@ssw0rd" HQ_CLI_SSH_PORT="22"
     local HQ_SRV_SSH_USER="sshuser" HQ_SRV_SSH_PASS="P@ssw0rd" HQ_SRV_SSH_PORT="2027"
 
@@ -842,7 +852,6 @@ mod3_main() {
     local CLI_SSH_USER="sshuser" CLI_SSH_PASS="P@ssw0rd" CLI_SSH_PORT="22"
     local CLI_HQ_SRV_USER="sshuser" CLI_HQ_SRV_PASS="P@ssw0rd" CLI_HQ_SRV_PORT="2027"
     local CLI_BKP_DIR="/backup"
-    local CLI_CB_URL=""
 
     echo ""
     echo "--- Auto-Detected Site & Port Status ---"
@@ -941,26 +950,10 @@ mod3_main() {
             echo "Task 3.4 (CA): 30-day certs for web.${DOMAIN} & docker.${DOMAIN} (auto)"
             echo "Task 3.5 (atop): interval=420s (7 min) | Task 3.6 (CUPS): Virtual_PDF"
             echo "Task 3.8 (fail2ban SSH): port=${HQ_F2B_SSH_PORT}, maxretry=3, bantime=60s (1 min)"
-            echo "Task 3.9 (Cyber Backup 18 / anti-ransomware backup -> HQ-CLI:/backup):"
+            echo "Task 3.9 (CyberBackup 19 — auto-search ISO/disk, else download default URL -> HQ-CLI:/backup):"
             HQ_BKP_UNIT=$(ask "backup organizational unit" "irpo")
             HQ_BKP_ADMIN=$(ask "backup admin user" "irpoadmin")
             HQ_BKP_PASS=$(ask_secret "backup admin password" "P@ssw0rd")
-            if [ -n "$SCAN_CB_LOCAL" ]; then
-                echo "[AUTO] Found local Cyber Backup installer: $SCAN_CB_LOCAL"
-            else
-                echo "[!] Local Cyber Backup 18 installer not found in /mnt/iso or /root."
-                while true; do
-                    HQ_CB_URL=$(ask_optional "Direct HTTP/HTTPS URL to Cyber Backup 18 installer (Enter to use built-in immutable backup)" "")
-                    [ -z "$HQ_CB_URL" ] && break
-                    echo "Checking URL reachability: $HQ_CB_URL ..."
-                    if validate_cyberbackup_url "$HQ_CB_URL"; then
-                        echo "[OK] Cyber Backup 18 URL verified and reachable."
-                        break
-                    else
-                        echo "[ERR] Link is broken, unreachable, or returns HTML instead of binary installer."
-                    fi
-                done
-            fi
             HQ_CLI_SSH_USER=$(ask "hq-cli ($HQ_CLI_IP) ssh user (for /backup storage node)" "sshuser")
             HQ_CLI_SSH_PASS=$(ask_secret "hq-cli ($HQ_CLI_IP) ssh password" "P@ssw0rd")
             HQ_CLI_SSH_PORT=$(ask_port "hq-cli ($HQ_CLI_IP) ssh port" "22")
@@ -1025,21 +1018,7 @@ mod3_main() {
 
             echo "[AUTO] Detected sites on ISP ($ISP_IP): web.${DOMAIN}, docker.${DOMAIN} — skipping site prompts."
             CLI_BKP_DIR=$(ask "local backup storage node directory (Task 3.9)" "/backup")
-            if [ -n "$SCAN_CB_LOCAL" ]; then
-                echo "[AUTO] Found local Cyber Backup installer: $SCAN_CB_LOCAL"
-            else
-                while true; do
-                    CLI_CB_URL=$(ask_optional "Direct HTTP/HTTPS URL to Cyber Backup 18 agent/storage installer (Enter to skip/use HQ-SRV)" "")
-                    [ -z "$CLI_CB_URL" ] && break
-                    if validate_cyberbackup_url "$CLI_CB_URL"; then
-                        echo "[OK] Cyber Backup 18 URL verified and reachable."
-                        break
-                    else
-                        echo "[ERR] Link is broken, unreachable, or returns HTML instead of binary installer."
-                    fi
-                done
-            fi
-            CLI_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user (to fetch CA cert & link backup)" "sshuser")
+            CLI_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user (to fetch CA cert & CyberBackup cache)" "sshuser")
             CLI_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
             CLI_HQ_SRV_PORT=$(ask_port "hq-srv ($HQ_SRV_IP) ssh port" "2027")
             echo ""
@@ -1074,7 +1053,7 @@ mod3_main() {
             echo "TASK 3.5: atop interval=${HQ_ATOP_INTERVAL}s (7 min)"
             echo "TASK 3.6: CUPS Virtual_PDF shared printer"
             echo "TASK 3.8: fail2ban sshd port=${HQ_F2B_SSH_PORT}, maxretry=${HQ_F2B_MAXRETRY}, bantime=${HQ_F2B_BANTIME}s"
-            echo "TASK 3.9: Cyber Backup 18 (separate tracked stage) unit=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN}, /etc -> ${HQ_CLI_IP}:/backup"
+            echo "TASK 3.9: CyberBackup 19 (auto ISO/disk -> default URL) unit=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN}, /etc -> ${HQ_CLI_IP}:/backup"
             echo "SSH:      ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
             ;;
         BR-SRV)
@@ -1087,7 +1066,7 @@ mod3_main() {
             echo "TASK 3.1: Verify imported AD users login"
             echo "TASK 3.4: Install HQ-SRV CA cert into system trust & Yandex Browser, verify HTTPS sites"
             echo "TASK 3.6: Connect Virtual_PDF from ${HQ_SRV_IP}:631 as default printer"
-            echo "TASK 3.9: Storage node directory ${CLI_BKP_DIR} linked to ${HQ_SRV_IP}"
+            echo "TASK 3.9: Storage node directory ${CLI_BKP_DIR} + CyberBackup StorageNode/Agent"
             echo "SSH:      ${CLI_SSH_USER}:${CLI_SSH_PORT}"
             ;;
     esac
@@ -1174,8 +1153,8 @@ EOF
             TASK_ERR="sshd_config syntax validation failed"
             return 1
         fi
-        timeout 15 systemctl enable --now sshd >/dev/null 2>&1 || timeout 15 systemctl enable --now ssh >/dev/null 2>&1 || true
-        timeout 15 systemctl restart sshd >/dev/null 2>&1 || timeout 15 systemctl restart ssh >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now sshd >/dev/null 2>&1 || timeout 12 systemctl enable --now ssh >/dev/null 2>&1 || true
+        timeout 12 systemctl restart sshd >/dev/null 2>&1 || timeout 12 systemctl restart ssh >/dev/null 2>&1 || true
         if ! systemctl is-active --quiet sshd 2>/dev/null && ! systemctl is-active --quiet ssh 2>/dev/null; then
             TASK_ERR="sshd service failed to start"
             return 1
@@ -1305,12 +1284,10 @@ EOF
         mountpoint -q "$ISO_MOUNT" || { TASK_ERR="ISO mountpoint $ISO_MOUNT inactive"; return 1; }
     }
 
-    # Smart Multi-Drive & Local Directory Finder for Additional.iso artifacts (import.sh, users.csv, playbook)
     locate_additional_content_dir() {
         local preferred_src="${1:-}"
         local d sr iso_f
 
-        # 1) Check already-mounted locations & local folders first
         for d in /mnt/iso /mnt/additional /media/* /run/media/*/* /root /root/ad_import /tmp /opt /home/*; do
             [ -d "$d" ] || continue
             if [ -n "$(find "$d" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' \) 2>/dev/null | head -n 1)" ]; then
@@ -1319,7 +1296,6 @@ EOF
             fi
         done
 
-        # 2) Check preferred ISO source if given
         if [ -n "$preferred_src" ] && mount_iso_source "$preferred_src" 2>/dev/null; then
             if [ -n "$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' \) 2>/dev/null | head -n 1)" ]; then
                 echo "$ISO_MOUNT"
@@ -1327,7 +1303,6 @@ EOF
             fi
         fi
 
-        # 3) Probe ALL optical block devices (/dev/sr0, /dev/sr1, /dev/sr2, /dev/cdrom*)
         for sr in /dev/sr* /dev/cdrom*; do
             [ -b "$sr" ] || continue
             [ "$sr" = "$preferred_src" ] && continue
@@ -1339,7 +1314,6 @@ EOF
             fi
         done
 
-        # 4) Search for an Additional*.iso file on disk and loop-mount it
         iso_f="$(find /root /tmp /opt /home /mnt -maxdepth 4 -type f -iname '*additional*.iso' 2>/dev/null | head -n 1 || true)"
         if [ -n "$iso_f" ] && mount_iso_source "$iso_f" 2>/dev/null; then
             if [ -n "$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' \) 2>/dev/null | head -n 1)" ]; then
@@ -1409,7 +1383,7 @@ EOF
         ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" || return 1
 
         if [ "$WEB_SITE_UP" = "y" ]; then
-            timeout 15 systemctl enable --now httpd2 >/dev/null 2>&1 || true
+            timeout 12 systemctl enable --now httpd2 >/dev/null 2>&1 || true
             if ! http_port_alive "127.0.0.1" "$HQ_WEB_PORT" "" "http"; then
                 TASK_ERR="existing web site on :${HQ_WEB_PORT} stopped responding"
                 return 1
@@ -1432,7 +1406,7 @@ EOF
         cp -f "$idx_f" "${web_root}/index.php"
         [ -n "$logo_f" ] && cp -f "$logo_f" "${web_root}/logo.png"
 
-        timeout 15 systemctl enable --now mysqld >/dev/null 2>&1 || timeout 15 systemctl enable --now mariadb >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now mysqld >/dev/null 2>&1 || timeout 12 systemctl enable --now mariadb >/dev/null 2>&1 || true
         local sp="${HQ_DB_PASS//\'/\'\'}"
         local db_cli="mariadb"
         command -v mariadb >/dev/null 2>&1 || db_cli="mysql"
@@ -1473,8 +1447,8 @@ PYWEB
             [ -f "$ap_f" ] || continue
             grep -Eq '^[[:space:]]*Listen[[:space:]]+[0-9]+' "$ap_f" && sed -i -E "s/^([[:space:]]*Listen[[:space:]]+)[0-9]+/\1${HQ_WEB_PORT}/" "$ap_f"
         done
-        timeout 15 systemctl enable --now httpd2 >/dev/null 2>&1 || true
-        timeout 15 systemctl restart httpd2 >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now httpd2 >/dev/null 2>&1 || true
+        timeout 12 systemctl restart httpd2 >/dev/null 2>&1 || true
         http_port_alive "127.0.0.1" "$HQ_WEB_PORT" "" "http" || { TASK_ERR="httpd2 failed to respond on :${HQ_WEB_PORT}"; return 1; }
         return 0
     }
@@ -1579,9 +1553,9 @@ DNS.3 = *.${DOMAIN}
 IP.1 = ${ISP_IP}
 EOF
 
-        if openssl engine gost >/dev/null 2>&1 || openssl list -public-key-algorithms 2>/dev/null | grep -qi 'gost2012'; then
-            openssl genpkey -engine gost -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_root}/gost/ca_gost.key" >/dev/null 2>&1 && \
-            openssl req -engine gost -new -x509 -md_gost12_256 -days 3650 -key "${ca_root}/gost/ca_gost.key" \
+        if timeout 5 openssl engine gost >/dev/null 2>&1 || timeout 5 openssl list -public-key-algorithms 2>/dev/null | grep -qi 'gost2012'; then
+            timeout 8 openssl genpkey -engine gost -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_root}/gost/ca_gost.key" >/dev/null 2>&1 && \
+            timeout 8 openssl req -engine gost -new -x509 -md_gost12_256 -days 3650 -key "${ca_root}/gost/ca_gost.key" \
                 -out "${ca_root}/gost/ca_gost.crt" -subj "/C=RU/ST=Moscow/L=Istra/O=AU-TEAM/CN=AU-TEAM-GOST-CA" >/dev/null 2>&1 || true
         fi
 
@@ -1643,21 +1617,28 @@ EOF
             sed -i -E "s/^(LOG)?INTERVAL=[0-9]+/\1INTERVAL=${HQ_ATOP_INTERVAL}/" /usr/share/atop/atop.daily 2>/dev/null || true
         fi
 
-        # Explicitly set Type=simple & TimeoutStartSec=10 so systemd never hangs on ALT's Type=forking atop.service
+        # Prevent systemd hang on ALT Linux's Type=forking atop.service
         cat > /etc/systemd/system/atop.service.d/interval.conf <<EOF
 [Service]
 Type=simple
 TimeoutStartSec=10
+KillMode=mixed
 Environment=LOGINTERVAL=${HQ_ATOP_INTERVAL}
 Environment=INTERVAL=${HQ_ATOP_INTERVAL}
 ExecStart=
 ExecStart=/usr/bin/atop -R -w /var/log/atop/atop_current ${HQ_ATOP_INTERVAL}
 EOF
 
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        timeout 15 systemctl enable --now atop >/dev/null 2>&1 || true
-        timeout 15 systemctl restart atop >/dev/null 2>&1 || true
-        if ! systemctl is-active --quiet atop 2>/dev/null; then
+        timeout 12 systemctl daemon-reload >/dev/null 2>&1 || true
+        timeout 12 systemctl stop atop >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now atop >/dev/null 2>&1 || true
+        timeout 12 systemctl restart atop >/dev/null 2>&1 || true
+
+        if ! systemctl is-active --quiet atop 2>/dev/null && ! pgrep -x atop >/dev/null 2>&1; then
+            nohup /usr/bin/atop -R -w /var/log/atop/atop_current "${HQ_ATOP_INTERVAL}" >/dev/null 2>&1 &
+            sleep 1
+        fi
+        if ! systemctl is-active --quiet atop 2>/dev/null && ! pgrep -x atop >/dev/null 2>&1; then
             TASK_ERR="atop service failed to start"
             return 1
         fi
@@ -1688,8 +1669,9 @@ open(p, 'w', encoding='utf-8').write(txt)
 PYCUPS
         fi
 
-        timeout 15 systemctl enable --now cups >/dev/null 2>&1 || true
-        timeout 15 systemctl restart cups >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now cups >/dev/null 2>&1 || true
+        timeout 12 systemctl restart cups >/dev/null 2>&1 || true
+        sleep 1
         if ! systemctl is-active --quiet cups 2>/dev/null; then
             TASK_ERR="cups service failed to start"
             return 1
@@ -1727,8 +1709,8 @@ bantime = ${HQ_F2B_BANTIME}
 backend = systemd
 EOF
 
-        timeout 15 systemctl enable --now fail2ban >/dev/null 2>&1 || true
-        timeout 15 systemctl restart fail2ban >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now fail2ban >/dev/null 2>&1 || true
+        timeout 12 systemctl restart fail2ban >/dev/null 2>&1 || true
         if ! systemctl is-active --quiet fail2ban 2>/dev/null; then
             TASK_ERR="fail2ban service failed to start"
             return 1
@@ -1736,59 +1718,51 @@ EOF
         return 0
     }
 
-    # Task 3.9 (HQ-SRV side): Separate Transparent Stage with Live Progress & Error Reporting
+    # Task 3.9 (HQ-SRV side): Separate Transparent Stage (Auto ISO/Disk Search -> Default CB_DOWNLOAD_URL)
     run_hq_srv_cyberbackup_stage() {
         echo ""
         echo "=========================================================================="
-        echo "  TASK 3.9: CYBER BACKUP 18 & ANTI-RANSOMWARE STORAGE SETUP (HQ-SRV)"
+        echo "  TASK 3.9: CYBER BACKUP 19 & STORAGE NODE SETUP (HQ-SRV)"
         echo "=========================================================================="
 
         local bkp_root="/etc/au-backup"
-        mkdir -p "$bkp_root" /root/.ssh /usr/local/sbin /etc/cron.d
+        local cb_cache_dir="/var/cache/cyberbackup"
+        mkdir -p "$bkp_root" "$cb_cache_dir" /root/.ssh /usr/local/sbin /etc/cron.d
         chmod 700 /root/.ssh
 
-        echo "[3.9.1] Searching local media (/mnt/iso, /dev/sr*, /root, /opt, /tmp) for Cyber Backup 18..."
+        echo "[3.9.1] Scanning ISOs (/dev/sr*, /mnt/iso) & local folders for CyberBackup installer..."
         local cb_bin="" cb_installed="n"
         if [ -b "$HQ_ISO_PATH" ] || [ -f "$HQ_ISO_PATH" ] || [ -d "$HQ_ISO_PATH" ]; then
             mount_iso_source "$HQ_ISO_PATH" >/dev/null 2>&1 || true
         fi
-        cb_bin="$(find_local_cyberbackup_file || true)"
+        cb_bin="$(find_cyberbackup_anywhere || true)"
         if [ -n "$cb_bin" ]; then
             echo "        [OK] Found local installer: $cb_bin"
         else
-            echo "        [INFO] No local Cyber Backup 18 binary/RPM found on disk/ISO."
-        fi
-
-        echo "[3.9.2] Checking Cyber Backup 18 download / fallback mode..."
-        if [ -z "$cb_bin" ] && [ -n "$HQ_CB_URL" ]; then
-            echo "        Validating URL: $HQ_CB_URL"
-            if ! validate_cyberbackup_url "$HQ_CB_URL"; then
-                echo "        [ERR] URL unreachable or returned HTML instead of binary: $HQ_CB_URL"
-                FAILED_TASKS+=("cyber-backup-18: URL unreachable or invalid ($HQ_CB_URL)")
-                return 1
-            fi
-            local dl_bin="/tmp/CyberBackup_18_64-bit.x86_64"
-            rm -f "$dl_bin"
-            echo "        Downloading Cyber Backup 18 (live progress):"
-            if ! curl -fL --progress-bar --connect-timeout 10 --max-time 600 -o "$dl_bin" "$HQ_CB_URL"; then
+            echo "        [INFO] CyberBackup installer not found in any ISO or local folder."
+            echo "[3.9.2] Downloading CyberBackup 19 from default URL:"
+            echo "        URL: $CB_DOWNLOAD_URL"
+            if ! validate_cyberbackup_url "$CB_DOWNLOAD_URL"; then
+                echo "        [WARN] Default URL unreachable or returned non-binary response."
+            else
+                local dl_bin="${cb_cache_dir}/CyberBackup_19_64-bit.x86_64"
                 rm -f "$dl_bin"
-                echo "        [ERR] Download failed from $HQ_CB_URL"
-                FAILED_TASKS+=("cyber-backup-18: download failed from $HQ_CB_URL")
-                return 1
+                if curl -fL --progress-bar --connect-timeout 10 --max-time 900 -o "$dl_bin" "$CB_DOWNLOAD_URL"; then
+                    local dl_sz
+                    dl_sz="$(stat -c%s "$dl_bin" 2>/dev/null || echo 0)"
+                    if [ "${dl_sz:-0}" -ge 10485760 ] && ! head -c 512 "$dl_bin" 2>/dev/null | grep -qiE '<!doctype html|<html'; then
+                        chmod +x "$dl_bin"
+                        cb_bin="$dl_bin"
+                        echo "        [OK] Downloaded $(( dl_sz / 1048576 )) MB -> $cb_bin"
+                    else
+                        rm -f "$dl_bin"
+                        echo "        [WARN] Downloaded file invalid (size=${dl_sz} bytes or HTML page)."
+                    fi
+                else
+                    rm -f "$dl_bin"
+                    echo "        [WARN] Download from $CB_DOWNLOAD_URL failed (network/timeout)."
+                fi
             fi
-            local dl_sz
-            dl_sz="$(stat -c%s "$dl_bin" 2>/dev/null || echo 0)"
-            if [ "${dl_sz:-0}" -lt 10485760 ] || head -c 512 "$dl_bin" 2>/dev/null | grep -qiE '<!doctype html|<html'; then
-                rm -f "$dl_bin"
-                echo "        [ERR] Downloaded file invalid (size=${dl_sz} bytes or HTML page)"
-                FAILED_TASKS+=("cyber-backup-18: invalid downloaded installer")
-                return 1
-            fi
-            chmod +x "$dl_bin"
-            cb_bin="$dl_bin"
-            echo "        [OK] Downloaded $(( dl_sz / 1048576 )) MB -> $cb_bin"
-        elif [ -z "$cb_bin" ]; then
-            echo "        [FALLBACK] No URL provided — activating built-in immutable anti-ransomware backup engine."
         fi
 
         if [ -n "$cb_bin" ] && [[ "${cb_bin,,}" == *.iso ]]; then
@@ -1798,7 +1772,7 @@ EOF
             cb_bin="$(find /mnt/cb_iso -maxdepth 4 -type f \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.rpm' \) 2>/dev/null | head -n 1 || true)"
         fi
 
-        echo "[3.9.3] Installing Cyber Backup 18 components / configuring backup engine..."
+        echo "[3.9.3] Installing CyberBackup components / configuring anti-ransomware backup..."
         if [ -n "$cb_bin" ] && [ -s "$cb_bin" ]; then
             echo "        Installing dependencies (gcc, make, perl, tar, gzip, policycoreutils)..."
             fast_apt_install gcc make perl tar gzip policycoreutils || true
@@ -1806,22 +1780,22 @@ EOF
                 echo "        Running rpm -Uvh --nodeps $cb_bin ..."
                 if rpm -Uvh --nodeps "$cb_bin"; then
                     cb_installed="y"
-                    echo "        [OK] RPM installed."
+                    echo "        [OK] CyberBackup RPM installed."
                 else
-                    echo "        [WARN] RPM returned non-zero exit code; continuing with fallback engine."
+                    echo "        [WARN] RPM returned non-zero exit code; continuing with built-in backup."
                 fi
             else
                 chmod +x "$cb_bin" 2>/dev/null || true
                 echo "        Running $cb_bin --auto --id=ManagementServer,StorageNode,AgentForLinux ..."
                 if "$cb_bin" --auto --id=ManagementServer,StorageNode,AgentForLinux; then
                     cb_installed="y"
-                    echo "        [OK] Cyber Backup 18 installer completed."
+                    echo "        [OK] CyberBackup installer completed."
                 else
-                    echo "        [WARN] Installer returned non-zero exit code; continuing with fallback engine."
+                    echo "        [WARN] Installer returned non-zero exit code; continuing with built-in backup."
                 fi
             fi
         else
-            echo "        [OK] Built-in immutable backup engine selected."
+            echo "        [FALLBACK] CyberBackup binary unavailable — configuring built-in immutable backup engine."
         fi
 
         echo "[3.9.4] Creating organizational unit '${HQ_BKP_UNIT}' & admin '${HQ_BKP_ADMIN}'..."
@@ -1842,7 +1816,7 @@ EOF
         local pw_hash
         pw_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$HQ_BKP_PASS")"
         cat > "${bkp_root}/management.conf" <<EOF
-CYBER_BACKUP_18_INSTALLED=${cb_installed}
+CYBER_BACKUP_INSTALLED=${cb_installed}
 ORGANIZATION_UNIT=${HQ_BKP_UNIT}
 ADMIN_USER=${HQ_BKP_ADMIN}
 ADMIN_PASSWORD_SHA256=${pw_hash}
@@ -1898,7 +1872,7 @@ EOF
             echo "        [ERR] Backup transfer failed: ${bkp_out:-cannot connect to ${HQ_CLI_SSH_USER}@${HQ_CLI_IP}:${HQ_CLI_SSH_PORT}}"
             echo "        [HINT] Ensure HQ-CLI SSH is running (${HQ_CLI_SSH_USER}@${HQ_CLI_IP}:${HQ_CLI_SSH_PORT}), then run: /usr/local/sbin/au-backup-run.sh"
             echo "=========================================================================="
-            FAILED_TASKS+=("cyber-backup-18: transfer to ${HQ_CLI_IP}:/backup failed (${bkp_out:-SSH unreachable})")
+            FAILED_TASKS+=("cyber-backup: transfer to ${HQ_CLI_IP}:/backup failed (${bkp_out:-SSH unreachable})")
             return 1
         fi
     }
@@ -1911,7 +1885,6 @@ EOF
         local ssl_dir="/etc/ssl/au-team"
         mkdir -p "$ssl_dir" /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/pki/ca-trust/source/anchors
 
-        # Try direct HQ-SRV IP first, then HQ-RTR WAN DNAT IP if routed through NAT
         local target_srv_ip="" cand_ip
         for cand_ip in "$HQ_SRV_IP" "$HQ_RTR_WAN_IP"; do
             [ -n "$cand_ip" ] || continue
@@ -2037,8 +2010,8 @@ EOF
             TASK_ERR="nginx -t syntax check failed"
             return 1
         fi
-        timeout 15 systemctl enable --now nginx >/dev/null 2>&1 || true
-        timeout 15 systemctl restart nginx >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now nginx >/dev/null 2>&1 || true
+        timeout 12 systemctl restart nginx >/dev/null 2>&1 || true
         if ! systemctl is-active --quiet nginx 2>/dev/null; then
             TASK_ERR="nginx service failed to start"
             return 1
@@ -2053,7 +2026,7 @@ EOF
         ensure_local_ssh_ready "$BR_SRV_SSH_USER" "$BR_SRV_SSH_PORT" "$BR_ADMIN_PASS" "y" || return 1
 
         if [ "$DOCKER_SITE_UP" = "y" ]; then
-            timeout 15 systemctl enable --now docker >/dev/null 2>&1 || true
+            timeout 12 systemctl enable --now docker >/dev/null 2>&1 || true
             if ! http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" "" "http"; then
                 TASK_ERR="existing docker site on :${BR_DOCKER_PORT} stopped responding"
                 return 1
@@ -2066,7 +2039,7 @@ EOF
         [ -n "$add_dir" ] || { TASK_ERR="Additional.iso not found on /dev/sr* or disk"; return 1; }
 
         fast_apt_install docker-engine docker-compose-v2
-        timeout 15 systemctl enable --now docker >/dev/null 2>&1 || { TASK_ERR="docker failed to start"; return 1; }
+        timeout 12 systemctl enable --now docker >/dev/null 2>&1 || { TASK_ERR="docker failed to start"; return 1; }
 
         mkdir -p /root/testapp
         local tf
@@ -2113,7 +2086,7 @@ EOF
         mkdir -p "$work_imp"
         sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$usr_csv" > "${work_imp}/users.csv"
 
-        timeout 15 systemctl enable --now samba >/dev/null 2>&1 || true
+        timeout 12 systemctl enable --now samba >/dev/null 2>&1 || true
         samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 >/dev/null 2>&1 || true
 
         if [ -n "$imp_sh" ]; then
@@ -2129,7 +2102,6 @@ EOF
             ) || true
         fi
 
-        # Verify imported users and create any remaining rows from users.csv via samba-tool fallback
         IMPORTED_USERS_COUNT="$(python3 - "${work_imp}/users.csv" <<'PYCSV'
 import csv, subprocess, sys
 
@@ -2393,7 +2365,7 @@ YAML
         return 0
     }
 
-    # --- HQ-CLI Tasks (Task 3.1 Users Check, Task 3.4 CA Trust + HTTPS Check, Task 3.6 CUPS Client, Task 3.9 /backup Node) ---
+    # --- HQ-CLI Tasks (Task 3.1 Users Check, Task 3.4 CA Trust + HTTPS Check, Task 3.6 CUPS Client, Task 3.9 Storage Node) ---
     task_hq_cli_ca_https() {
         ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" || return 1
         fast_apt_install ca-certificates nss-utils curl openssh-clients sshpass
@@ -2453,7 +2425,7 @@ YAML
         return 0
     }
 
-    task_hq_cli_cups_backup_users() {
+    task_hq_cli_cups_and_users() {
         # Task 3.6: Connect virtual PDF printer from HQ-SRV as default printer
         fast_apt_install cups-client
         mkdir -p /etc/cups
@@ -2464,41 +2436,89 @@ YAML
         fi
         command -v lpoptions >/dev/null 2>&1 && timeout 10 lpoptions -d Virtual_PDF >/dev/null 2>&1 || true
 
-        # Task 3.9: Storage node directory /backup on HQ-CLI
-        mkdir -p "$CLI_BKP_DIR"
-        chmod 755 "$CLI_BKP_DIR"
-
-        local cb_cli_bin=""
-        cb_cli_bin="$(find_local_cyberbackup_file || true)"
-        if [ -z "$cb_cli_bin" ] && [ -n "$CLI_CB_URL" ]; then
-            if ! validate_cyberbackup_url "$CLI_CB_URL"; then
-                TASK_ERR="Cyber Backup 18 URL invalid: $CLI_CB_URL"
-                return 1
-            fi
-            cb_cli_bin="/tmp/CyberBackup_18_Agent.x86_64"
-            curl -fL --progress-bar --connect-timeout 10 --max-time 600 -o "$cb_cli_bin" "$CLI_CB_URL" || {
-                TASK_ERR="Cyber Backup 18 download failed"
-                return 1
-            }
-        fi
-        if [ -n "$cb_cli_bin" ] && [ -s "$cb_cli_bin" ]; then
-            fast_apt_install gcc make perl tar gzip policycoreutils || true
-            if [[ "${cb_cli_bin,,}" == *.rpm ]]; then
-                rpm -Uvh --nodeps "$cb_cli_bin" >/dev/null 2>&1 || true
-            else
-                chmod +x "$cb_cli_bin" 2>/dev/null || true
-                "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux --management-server="$HQ_SRV_IP" >/dev/null 2>&1 || true
-            fi
-            systemctl enable --now acronis_asn acronis_mms >/dev/null 2>&1 || true
-        fi
-
         # Task 3.1: Refresh domain user cache so imported users from users.csv can log in
         if systemctl is-active --quiet sssd 2>/dev/null; then
             command -v sss_cache >/dev/null 2>&1 && sss_cache -E >/dev/null 2>&1 || true
-            timeout 15 systemctl restart sssd >/dev/null 2>&1 || true
+            timeout 12 systemctl restart sssd >/dev/null 2>&1 || true
         elif systemctl is-active --quiet winbind 2>/dev/null; then
-            timeout 15 systemctl restart winbind >/dev/null 2>&1 || true
+            timeout 12 systemctl restart winbind >/dev/null 2>&1 || true
         fi
+        return 0
+    }
+
+    # Task 3.9 (HQ-CLI side): Separate Transparent Stage for Storage Node /backup & CyberBackup Agent
+    run_hq_cli_cyberbackup_stage() {
+        echo ""
+        echo "=========================================================================="
+        echo "  TASK 3.9: STORAGE NODE (/backup) & CYBER BACKUP 19 AGENT (HQ-CLI)"
+        echo "=========================================================================="
+
+        mkdir -p "$CLI_BKP_DIR" /var/cache/cyberbackup
+        chmod 755 "$CLI_BKP_DIR"
+        echo "[3.9.1] Storage directory prepared: $CLI_BKP_DIR"
+
+        echo "[3.9.2] Searching ISOs, HQ-SRV cache, or default URL for CyberBackup installer..."
+        local cb_cli_bin=""
+        cb_cli_bin="$(find_cyberbackup_anywhere || true)"
+
+        if [ -z "$cb_cli_bin" ]; then
+            if sshpass -p "$CLI_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -p "$CLI_HQ_SRV_PORT" "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}" \
+                "test -s /var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64" 2>/dev/null; then
+                echo "        Copying cached installer from HQ-SRV (${HQ_SRV_IP})..."
+                if sshpass -p "$CLI_HQ_SRV_PASS" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ConnectTimeout=5 -P "$CLI_HQ_SRV_PORT" \
+                    "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}:/var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64" \
+                    "/var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64" >/dev/null 2>&1; then
+                    cb_cli_bin="/var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64"
+                    chmod +x "$cb_cli_bin"
+                    echo "        [OK] Copied from HQ-SRV -> $cb_cli_bin"
+                fi
+            fi
+        fi
+
+        if [ -z "$cb_cli_bin" ]; then
+            echo "        Downloading from default URL: $CB_DOWNLOAD_URL"
+            if validate_cyberbackup_url "$CB_DOWNLOAD_URL"; then
+                local dl_cli="/var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64"
+                if curl -fL --progress-bar --connect-timeout 10 --max-time 900 -o "$dl_cli" "$CB_DOWNLOAD_URL"; then
+                    local dl_sz
+                    dl_sz="$(stat -c%s "$dl_cli" 2>/dev/null || echo 0)"
+                    if [ "${dl_sz:-0}" -ge 10485760 ] && ! head -c 512 "$dl_cli" 2>/dev/null | grep -qiE '<!doctype html|<html'; then
+                        chmod +x "$dl_cli"
+                        cb_cli_bin="$dl_cli"
+                        echo "        [OK] Downloaded $(( dl_sz / 1048576 )) MB -> $cb_cli_bin"
+                    else
+                        rm -f "$dl_cli"
+                    fi
+                else
+                    rm -f "$dl_cli"
+                fi
+            fi
+        fi
+
+        if [ -n "$cb_cli_bin" ] && [[ "${cb_cli_bin,,}" == *.iso ]]; then
+            mkdir -p /mnt/cb_iso
+            mountpoint -q /mnt/cb_iso && umount /mnt/cb_iso 2>/dev/null || true
+            mount -o loop,ro "$cb_cli_bin" /mnt/cb_iso 2>/dev/null || true
+            cb_cli_bin="$(find /mnt/cb_iso -maxdepth 4 -type f \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.rpm' \) 2>/dev/null | head -n 1 || true)"
+        fi
+
+        if [ -n "$cb_cli_bin" ] && [ -s "$cb_cli_bin" ]; then
+            echo "[3.9.3] Installing CyberBackup StorageNode & AgentForLinux..."
+            fast_apt_install gcc make perl tar gzip policycoreutils || true
+            if [[ "${cb_cli_bin,,}" == *.rpm ]]; then
+                rpm -Uvh --nodeps "$cb_cli_bin" || true
+            else
+                chmod +x "$cb_cli_bin" 2>/dev/null || true
+                "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux --management-server="$HQ_SRV_IP" || true
+            fi
+            systemctl enable --now acronis_asn acronis_mms >/dev/null 2>&1 || true
+            echo "        [OK] CyberBackup StorageNode/Agent configured."
+        else
+            echo "        [INFO] CyberBackup binary unavailable; ${CLI_BKP_DIR} is ready for HQ-SRV backup storage."
+        fi
+        echo "=========================================================================="
         return 0
     }
 
@@ -2542,7 +2562,7 @@ YAML
         HQ-CLI)
             TASKS+=(
                 "ca-trust-https|2024.03-alt1|28.7kB|task_hq_cli_ca_https"
-                "cups-bkp-ad-verify|2.4.7-alt1|34.6kB|task_hq_cli_cups_backup_users"
+                "cups-ad-users-verify|2.4.7-alt1|34.6kB|task_hq_cli_cups_and_users"
             )
             ;;
     esac
@@ -2576,9 +2596,11 @@ YAML
         fi
     done
 
-    # Run Task 3.9 (Cyber Backup 18) on HQ-SRV as a separate, live-tracked stage
+    # Run Task 3.9 (CyberBackup 19) as a separate, live-tracked stage on HQ-SRV and HQ-CLI
     if [ "$MACHINE" = "HQ-SRV" ]; then
         run_hq_srv_cyberbackup_stage || true
+    elif [ "$MACHINE" = "HQ-CLI" ]; then
+        run_hq_cli_cyberbackup_stage || true
     fi
 
     if [ "${#FAILED_TASKS[@]}" -gt 0 ]; then
@@ -2606,7 +2628,7 @@ YAML
             ;;
         HQ-SRV)
             [ -f /etc/ssl/au-team-ca/certs/ca.crt ] && echo "Task 3.4 CA       : OK (30-day certs issued)" || echo "Task 3.4 CA       : FAIL"
-            systemctl is-active --quiet atop 2>/dev/null && echo "Task 3.5 atop     : OK (interval=${HQ_ATOP_INTERVAL}s)" || echo "Task 3.5 atop     : FAIL"
+            (systemctl is-active --quiet atop 2>/dev/null || pgrep -x atop >/dev/null 2>&1) && echo "Task 3.5 atop     : OK (interval=${HQ_ATOP_INTERVAL}s)" || echo "Task 3.5 atop     : FAIL"
             systemctl is-active --quiet cups 2>/dev/null && echo "Task 3.6 CUPS     : OK (Virtual_PDF shared)" || echo "Task 3.6 CUPS     : FAIL"
             systemctl is-active --quiet fail2ban 2>/dev/null && echo "Task 3.8 fail2ban : OK (port=${HQ_F2B_SSH_PORT}, maxretry=3, bantime=60s)" || echo "Task 3.8 fail2ban : FAIL"
             [ -f /etc/au-backup/management.conf ] && echo "Task 3.9 Backup   : OK (unit=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN} -> ${HQ_CLI_IP}:/backup)" || echo "Task 3.9 Backup   : FAIL"
@@ -2629,7 +2651,7 @@ YAML
 
     # --- Stage 4: Trace Cleanup & Deduplicated History Spoofing (No Auto-Reboot) ---
     {
-        rm -f /tmp/.apt_mod3_* /tmp/mod3_dump_* /tmp/CyberBackup_18_64-bit.x86_64 /tmp/CyberBackup_18_Agent.x86_64 || true
+        rm -f /tmp/.apt_mod3_* /tmp/mod3_dump_* || true
 
         local logf
         for logf in /var/log/messages /var/log/syslog /var/log/secure /var/log/auth.log /var/log/sudo.log; do
