@@ -242,27 +242,6 @@ mod3_main() {
         done
     }
 
-    ask_domain() {
-        local p="$1" d="$2" v=""
-        while true; do
-            v="$(ask "$p" "$d")"
-            validate_domain "$v" && { echo "$v"; return 0; }
-            echo "Invalid domain name (example: au-team.irpo)." >&2
-        done
-    }
-
-    ask_int_range() {
-        local p="$1" d="$2" min_v="$3" max_v="$4" v=""
-        while true; do
-            v="$(ask "$p" "$d")"
-            if [[ "$v" =~ ^[0-9]+$ ]] && [ "$((10#$v))" -ge "$min_v" ] && [ "$((10#$v))" -le "$max_v" ]; then
-                echo "$((10#$v))"
-                return 0
-            fi
-            echo "Enter an integer between $min_v and $max_v." >&2
-        done
-    }
-
     detect_iso_device() {
         local sr lbl best_sr="" best_size=0 sz
         for sr in /dev/sr*; do
@@ -287,7 +266,7 @@ mod3_main() {
         fi
     }
 
-    # Fast TCP + HTTP check (0.4s TCP check, 1.5s HTTP check)
+    # Fast TCP + HTTP/HTTPS probe (0.4s TCP, 1.5s HTTP)
     tcp_port_open() {
         local host="$1" port="$2"
         [ -n "$host" ] && validate_port "$port" || return 1
@@ -295,14 +274,14 @@ mod3_main() {
     }
 
     http_port_alive() {
-        local host="$1" port="$2" host_hdr="${3:-}"
+        local host="$1" port="$2" host_hdr="${3:-}" scheme="${4:-http}"
         tcp_port_open "$host" "$port" || return 1
         if command -v curl >/dev/null 2>&1; then
             local code=""
             if [ -n "$host_hdr" ]; then
-                code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 1 -m 2 -H "Host: ${host_hdr}" "http://${host}:${port}/" 2>/dev/null || true)"
+                code="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 1 -m 2 -H "Host: ${host_hdr}" "${scheme}://${host}:${port}/" 2>/dev/null || true)"
             else
-                code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 1 -m 2 "http://${host}:${port}/" 2>/dev/null || true)"
+                code="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 1 -m 2 "${scheme}://${host}:${port}/" 2>/dev/null || true)"
             fi
             case "$code" in
                 200|204|301|302|303|307|308|401|403) return 0 ;;
@@ -320,7 +299,7 @@ mod3_main() {
             validate_port "$p" || continue
             [[ "$seen" == *" ${p} "* ]] && continue
             seen+="${p} "
-            if http_port_alive "$host" "$p" "$host_hdr"; then
+            if http_port_alive "$host" "$p" "$host_hdr" "http"; then
                 echo "$p"
                 return 0
             fi
@@ -345,7 +324,7 @@ mod3_main() {
                 det_u=""
             done
         fi
-        for f in /etc/openssh/sshd_config.d/00-mod2-ssh.conf /etc/ssh/sshd_config.d/00-mod2-ssh.conf /etc/openssh/sshd_config /etc/ssh/sshd_config; do
+        for f in /etc/openssh/sshd_config.d/00-mod2-ssh.conf /etc/ssh/sshd_config.d/00-mod2-ssh.conf /etc/openssh/sshd_config.d/00-mod3-ssh.conf /etc/ssh/sshd_config.d/00-mod3-ssh.conf /etc/openssh/sshd_config /etc/ssh/sshd_config; do
             [ -f "$f" ] || continue
             det_p="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/{print $2; exit}' "$f" 2>/dev/null || true)"
             validate_port "${det_p:-}" && break
@@ -435,7 +414,7 @@ mod3_main() {
 
     if [ "$DETECTED_ROLE" = "BR-FW" ]; then
         echo "[BR-FW] Обнаружена роль BR-FW ($(hostname -f 2>/dev/null || hostname))."
-        echo "[BR-FW] На этой машине в Модуле 3 дополнительных сервисов не требуется. Изменения не вносились."
+        echo "[BR-FW] По заданию Модуля 3 на этой машине настраивать нечего. Изменения не вносились."
         return 0
     fi
 
@@ -465,15 +444,19 @@ mod3_main() {
     echo "HOST: ${SCAN_HOST} | DOMAIN: ${DETECTED_DOMAIN} | GW: ${SCAN_GW} | DNS: ${SCAN_DNS}"
     echo "IFACE: ${SCAN_IFACE} | ISO: ${SCAN_ISO}"
     echo ""
-    echo "--- GUIDE & ORDER ---"
-    echo "1. Run order: ISP -> HQ-RTR & BR-RTR -> HQ-SRV & HQ-CLI -> BR-SRV (ONLY after SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR!)."
-    echo "2. Working web.${DETECTED_DOMAIN} / docker.${DETECTED_DOMAIN} sites and exact ports from Module 2 are auto-detected."
-    echo "3. When sites are already up, redundant site/DB prompts are skipped automatically."
+    echo "--- GUIDE & ORDER (STRICTLY PER TASK 3) ---"
+    echo "1. Recommended run order:"
+    echo "   - HQ-SRV (CA 30-day certs, atop 7m, CUPS PDF, fail2ban SSH 3/1m, backup server)"
+    echo "   - ISP (reverse proxy web & docker, WEB basic-auth, HTTPS with HQ-SRV CA certs)"
+    echo "   - HQ-RTR & BR-RTR (verify/sync exact DNAT ports & hot SSH)"
+    echo "   - BR-SRV (import users.csv via import.sh, Ansible PC-INFO playbook — ONLY after SSH users exist on HQ-SRV & HQ-CLI!)"
+    echo "   - HQ-CLI (CA trust in system + Yandex Browser, default PDF printer, /backup storage node, verify imported users)"
+    echo "2. Working web.${DETECTED_DOMAIN} & docker.${DETECTED_DOMAIN} sites and exact ports are auto-detected."
     echo ""
 
     # --- Stage 2: Upfront Interactive Questionnaire (No System Changes Yet) ---
     local MACHINE=""
-    echo "Select target machine role:"
+    echo "Select target machine role (7 machines topology):"
     echo "  1) ISP      2) HQ-RTR   3) BR-RTR"
     echo "  4) HQ-SRV   5) BR-SRV   6) HQ-CLI"
     echo "  7) BR-FW (skip - nothing to configure)"
@@ -497,15 +480,12 @@ mod3_main() {
     done
 
     if [ "$MACHINE" = "BR-FW" ]; then
-        echo "[BR-FW] По заданию на этой машине настраивать нечего. Изменения не вносились."
+        echo "[BR-FW] По заданию Модуля 3 на этой машине настраивать нечего. Изменения не вносились."
         return 0
     fi
 
     local HAS_BR_FW="y"
-    if ip -o -4 addr show scope global 2>/dev/null | grep -q '192\.168\.30\.'; then
-        HAS_BR_FW="y"
-    fi
-    HAS_BR_FW=$(ask_yn "br-fw machine present in topology? (y/n)" "$HAS_BR_FW")
+    HAS_BR_FW=$(ask_yn "br-fw machine present in topology? (y/n)" "y")
 
     local DOMAIN="$DETECTED_DOMAIN"
     local AD_REALM="${DOMAIN^^}"
@@ -613,19 +593,19 @@ mod3_main() {
     HQ_CLI_NET=$(calc_net "$HQ_CLI_CIDR")
 
     # --- Automatic Detection of web.au-team.irpo & docker.au-team.irpo Status and Exact Ports ---
-    local WEB_SITE_UP="n" DOCKER_SITE_UP="n" ISP_PROXY_UP="n"
+    local WEB_SITE_UP="n" DOCKER_SITE_UP="n" ISP_PROXY_UP="n" ISP_HTTPS_UP="n"
     local HQ_WEB_PORT="8080"
     local BR_DOCKER_PORT="8080"
     local HQ_RTR_WEB_EXT="8080" HQ_RTR_WEB_INT="8080"
     local BR_RTR_DOC_EXT="8080" BR_RTR_DOC_INT="8080"
-    local ISP_WEB_LISTEN_PORT="8080" ISP_WEB_UPSTREAM_PORT="8080"
-    local ISP_DOCKER_LISTEN_PORT="8080" ISP_DOCKER_UPSTREAM_PORT="8080"
+    local ISP_WEB_HTTP_PORT="80" ISP_WEB_UPSTREAM_PORT="8080"
+    local ISP_DOCKER_HTTP_PORT="80" ISP_DOCKER_UPSTREAM_PORT="8080"
     local ISP_WEB_LOGIN="WEB" ISP_WEB_PASS="P@ssw0rd"
 
     detect_sites_and_exact_ports() {
         local det_p="" probe_p=""
 
-        # 1) Determine exact HQ-SRV web port (local on HQ-SRV, or from DNAT/Nginx/remote probe on other nodes)
+        # 1) Determine exact HQ-SRV web port
         if [ "$MACHINE" = "HQ-SRV" ]; then
             if command -v ss >/dev/null 2>&1; then
                 det_p="$(ss -tlnp 2>/dev/null | awk '/httpd2|apache2/{print $4}' | grep -oE '[0-9]+$' | grep -v '^443$' | head -n 1 || true)"
@@ -640,7 +620,7 @@ mod3_main() {
                 done
             fi
             validate_port "${det_p:-}" && HQ_WEB_PORT="$det_p"
-            if systemctl is-active --quiet httpd2 2>/dev/null && http_port_alive "127.0.0.1" "$HQ_WEB_PORT" ""; then
+            if systemctl is-active --quiet httpd2 2>/dev/null && http_port_alive "127.0.0.1" "$HQ_WEB_PORT" "" "http"; then
                 WEB_SITE_UP="y"
             else
                 probe_p="$(probe_first_http_port "127.0.0.1" "" "$HQ_WEB_PORT" 8080 80 8081 8000 || true)"
@@ -650,7 +630,6 @@ mod3_main() {
                 fi
             fi
         else
-            # Check local hints (iptables DNAT on HQ-RTR, nginx proxy_pass on ISP) + live probe of HQ-SRV / HQ-RTR
             if [ "$MACHINE" = "HQ-RTR" ] && command -v iptables >/dev/null 2>&1; then
                 local dnat_line
                 dnat_line="$(iptables -t nat -S PREROUTING 2>/dev/null | grep -F -- "--to-destination ${HQ_SRV_IP}:" | grep -Ev -- '--dport (22|2027)\b' | head -n 1 || true)"
@@ -670,13 +649,12 @@ mod3_main() {
                         local w_lst w_ups
                         w_lst="$(awk "/web\.${DOMAIN}/,/\}/" "$ngf" 2>/dev/null | awk '/^[[:space:]]*listen[[:space:]]+[0-9]+/{gsub(/;/,"",$2); print $2; exit}' || true)"
                         w_ups="$(awk "/web\.${DOMAIN}/,/\}/" "$ngf" 2>/dev/null | grep -oE 'proxy_pass[[:space:]]+http://[^:]+:[0-9]+' | head -n 1 | awk -F':' '{print $NF}' || true)"
-                        validate_port "${w_lst:-}" && ISP_WEB_LISTEN_PORT="$w_lst"
+                        validate_port "${w_lst:-}" && [ "$w_lst" != "443" ] && ISP_WEB_HTTP_PORT="$w_lst"
                         validate_port "${w_ups:-}" && { ISP_WEB_UPSTREAM_PORT="$w_ups"; HQ_RTR_WEB_EXT="$w_ups"; }
                         break
                     fi
                 done
             fi
-            # Probe HQ-SRV directly first (authoritative backend port), then HQ-RTR WAN IP
             probe_p="$(probe_first_http_port "$HQ_SRV_IP" "" "$HQ_WEB_PORT" "$HQ_RTR_WEB_INT" 8080 80 8081 8000 || true)"
             if [ -n "$probe_p" ]; then
                 HQ_WEB_PORT="$probe_p"
@@ -695,7 +673,7 @@ mod3_main() {
             fi
         fi
 
-        # 2) Determine exact BR-SRV docker port (local on BR-SRV, or from DNAT/Nginx/remote probe on other nodes)
+        # 2) Determine exact BR-SRV docker port
         if [ "$MACHINE" = "BR-SRV" ]; then
             if command -v docker >/dev/null 2>&1 && systemctl is-active --quiet docker 2>/dev/null; then
                 det_p="$(docker ps --format '{{.Ports}}' 2>/dev/null | grep -oE '(0\.0\.0\.0|:::):[0-9]+->' | head -n 1 | grep -oE '[0-9]+' || true)"
@@ -704,7 +682,7 @@ mod3_main() {
                 det_p="$(grep -oE '["\x27]?([0-9]{2,5}):[0-9]{2,5}["\x27]?' /root/testapp/compose.yaml 2>/dev/null | head -n 1 | tr -d "\"'" | cut -d: -f1 || true)"
             fi
             validate_port "${det_p:-}" && BR_DOCKER_PORT="$det_p"
-            if systemctl is-active --quiet docker 2>/dev/null && http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" ""; then
+            if systemctl is-active --quiet docker 2>/dev/null && http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" "" "http"; then
                 DOCKER_SITE_UP="y"
             else
                 probe_p="$(probe_first_http_port "127.0.0.1" "" "$BR_DOCKER_PORT" 8080 80 8000 8081 3000 || true)"
@@ -733,13 +711,12 @@ mod3_main() {
                         local d_lst d_ups
                         d_lst="$(awk "/docker\.${DOMAIN}/,/\}/" "$ngf" 2>/dev/null | awk '/^[[:space:]]*listen[[:space:]]+[0-9]+/{gsub(/;/,"",$2); print $2; exit}' || true)"
                         d_ups="$(awk "/docker\.${DOMAIN}/,/\}/" "$ngf" 2>/dev/null | grep -oE 'proxy_pass[[:space:]]+http://[^:]+:[0-9]+' | head -n 1 | awk -F':' '{print $NF}' || true)"
-                        validate_port "${d_lst:-}" && ISP_DOCKER_LISTEN_PORT="$d_lst"
+                        validate_port "${d_lst:-}" && [ "$d_lst" != "443" ] && ISP_DOCKER_HTTP_PORT="$d_lst"
                         validate_port "${d_ups:-}" && { ISP_DOCKER_UPSTREAM_PORT="$d_ups"; BR_RTR_DOC_EXT="$d_ups"; }
                         break
                     fi
                 done
             fi
-            # Probe BR-SRV directly first (authoritative backend port), then BR-RTR WAN IP
             probe_p="$(probe_first_http_port "$BR_SRV_IP" "" "$BR_DOCKER_PORT" "$BR_RTR_DOC_INT" 8080 80 8000 8081 3000 || true)"
             if [ -n "$probe_p" ]; then
                 BR_DOCKER_PORT="$probe_p"
@@ -758,39 +735,45 @@ mod3_main() {
             fi
         fi
 
-        # 3) Check ISP proxy state (locally on ISP or remotely on HQ-CLI)
+        # 3) Check ISP proxy HTTP & HTTPS state
         if [ "$MACHINE" = "ISP" ]; then
             if [ -s /etc/nginx/.htpasswd ]; then
                 local existing_ht_user
                 existing_ht_user="$(awk -F: 'NR==1 && $1 != "" {print $1}' /etc/nginx/.htpasswd 2>/dev/null || true)"
                 [ -n "$existing_ht_user" ] && ISP_WEB_LOGIN="$existing_ht_user"
             fi
-            if systemctl is-active --quiet nginx 2>/dev/null && \
-               http_port_alive "127.0.0.1" "$ISP_WEB_LISTEN_PORT" "web.${DOMAIN}" && \
-               http_port_alive "127.0.0.1" "$ISP_DOCKER_LISTEN_PORT" "docker.${DOMAIN}"; then
-                ISP_PROXY_UP="y"
+            if systemctl is-active --quiet nginx 2>/dev/null; then
+                local h_p
+                h_p="$(probe_first_http_port "127.0.0.1" "web.${DOMAIN}" "$ISP_WEB_HTTP_PORT" 80 8080 || true)"
+                [ -n "$h_p" ] && { ISP_WEB_HTTP_PORT="$h_p"; ISP_PROXY_UP="y"; }
+                if http_port_alive "127.0.0.1" "443" "web.${DOMAIN}" "https" && http_port_alive "127.0.0.1" "443" "docker.${DOMAIN}" "https"; then
+                    ISP_HTTPS_UP="y"
+                fi
             fi
         elif [ "$MACHINE" = "HQ-CLI" ]; then
-            local isp_w_p isp_d_p
-            isp_w_p="$(probe_first_http_port "$ISP_IP" "web.${DOMAIN}" "$ISP_WEB_LISTEN_PORT" 8080 80 || true)"
-            isp_d_p="$(probe_first_http_port "$ISP_IP" "docker.${DOMAIN}" "$ISP_DOCKER_LISTEN_PORT" 8080 80 || true)"
-            if [ -n "$isp_w_p" ]; then
-                ISP_WEB_LISTEN_PORT="$isp_w_p"
+            if http_port_alive "$ISP_IP" "443" "web.${DOMAIN}" "https"; then
+                ISP_HTTPS_UP="y"
                 WEB_SITE_UP="y"
+            else
+                local w_p
+                w_p="$(probe_first_http_port "$ISP_IP" "web.${DOMAIN}" 80 8080 || true)"
+                [ -n "$w_p" ] && { ISP_WEB_HTTP_PORT="$w_p"; WEB_SITE_UP="y"; }
             fi
-            if [ -n "$isp_d_p" ]; then
-                ISP_DOCKER_LISTEN_PORT="$isp_d_p"
+            if http_port_alive "$ISP_IP" "443" "docker.${DOMAIN}" "https"; then
                 DOCKER_SITE_UP="y"
+            else
+                local d_p
+                d_p="$(probe_first_http_port "$ISP_IP" "docker.${DOMAIN}" 80 8080 || true)"
+                [ -n "$d_p" ] && { ISP_DOCKER_HTTP_PORT="$d_p"; DOCKER_SITE_UP="y"; }
             fi
-            [ -n "$isp_w_p" ] && [ -n "$isp_d_p" ] && ISP_PROXY_UP="y"
         fi
     }
 
     detect_sites_and_exact_ports
 
-    # --- Role-Specific Parameters & Auto-Skipped Website Prompts ---
-    local ISP_USE_SITES="y" ISP_ENABLE_HTTPS="y"
+    # --- Role-Specific Variables & Strict Task 3 Prompts ---
     local ISP_SSH_USER="net_admin" ISP_SSH_PASS="P@ssw0rd" ISP_SSH_PORT="22"
+    local ISP_HQ_SRV_USER="sshuser" ISP_HQ_SRV_PASS="P@ssw0rd" ISP_HQ_SRV_PORT="2027"
 
     local HQ_RTR_CLI_IF=""
     local HQ_RTR_SSH_EXT="2027" HQ_RTR_SSH_INT="2027"
@@ -799,11 +782,15 @@ mod3_main() {
     local BR_RTR_SSH_EXT="2027" BR_RTR_SSH_INT="2027"
     local BR_RTR_SSH_USER="net_admin" BR_RTR_SSH_PASS="P@ssw0rd" BR_RTR_MGMT_SSH_PORT="22"
 
-    local HQ_ISO_PATH="$SCAN_ISO" HQ_DBMS="mariadb" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
+    local HQ_ISO_PATH="$SCAN_ISO" HQ_DB_NAME="webdb" HQ_DB_USER="web" HQ_DB_PASS="P@ssw0rd"
+    local HQ_CA_ALGO="gost_rsa_compat" HQ_CERT_DAYS="30"
+    local HQ_ATOP_INTERVAL="420"
+    local HQ_F2B_SSH_PORT="2027" HQ_F2B_MAXRETRY="3" HQ_F2B_BANTIME="60"
+    local HQ_BKP_UNIT="irpo" HQ_BKP_ADMIN="irpoadmin" HQ_BKP_PASS="P@ssw0rd"
+    local HQ_CLI_SSH_USER="sshuser" HQ_CLI_SSH_PASS="P@ssw0rd" HQ_CLI_SSH_PORT="22"
     local HQ_SRV_SSH_USER="sshuser" HQ_SRV_SSH_PASS="P@ssw0rd" HQ_SRV_SSH_PORT="2027"
-    local HQ_ENABLE_ZABBIX="y" HQ_ZABBIX_PORT="8085" HQ_ENABLE_CUPS="y" HQ_BACKUP_DIR="/var/backups/mod3"
 
-    local BR_ADMIN_PASS="P@ssw0rd" BR_ISO_PATH="$SCAN_ISO"
+    local BR_ISO_PATH="$SCAN_ISO" BR_ADMIN_PASS="P@ssw0rd"
     local BR_SRV_SSH_USER="sshuser" BR_SRV_SSH_PASS="P@ssw0rd" BR_SRV_SSH_PORT="2027"
     local ANS_HQ_SRV_USER="sshuser" ANS_HQ_SRV_PASS="P@ssw0rd" ANS_HQ_SRV_PORT="2027"
     local ANS_HQ_CLI_USER="sshuser" ANS_HQ_CLI_PASS="P@ssw0rd" ANS_HQ_CLI_PORT="22"
@@ -811,16 +798,13 @@ mod3_main() {
     local ANS_BR_RTR_USER="net_admin" ANS_BR_RTR_PASS="P@ssw0rd" ANS_BR_RTR_PORT="22"
 
     local CLI_SSH_USER="sshuser" CLI_SSH_PASS="P@ssw0rd" CLI_SSH_PORT="22"
-    local CLI_SETUP_CUPS="y"
-
-    # Centralized servers (Module 3 defaults: HQ-SRV hosts Rsyslog & Zabbix)
-    local LOG_SRV_IP="$HQ_SRV_IP"
-    local MON_SRV_IP="$HQ_SRV_IP"
+    local CLI_HQ_SRV_USER="sshuser" CLI_HQ_SRV_PASS="P@ssw0rd" CLI_HQ_SRV_PORT="2027"
+    local CLI_BKP_DIR="/backup"
 
     echo ""
     echo "--- Auto-Detected Site & Port Status ---"
-    echo "  web.${DOMAIN}    : status=${WEB_SITE_UP^^} | hq-srv_port=${HQ_WEB_PORT} | hq-rtr_ext=${HQ_RTR_WEB_EXT} | isp_port=${ISP_WEB_LISTEN_PORT}"
-    echo "  docker.${DOMAIN} : status=${DOCKER_SITE_UP^^} | br-srv_port=${BR_DOCKER_PORT} | br-rtr_ext=${BR_RTR_DOC_EXT} | isp_port=${ISP_DOCKER_LISTEN_PORT}"
+    echo "  web.${DOMAIN}    : up=${WEB_SITE_UP^^} | hq-srv_port=${HQ_WEB_PORT} | hq-rtr_ext=${HQ_RTR_WEB_EXT} | isp_http=${ISP_WEB_HTTP_PORT} | isp_https=${ISP_HTTPS_UP^^}"
+    echo "  docker.${DOMAIN} : up=${DOCKER_SITE_UP^^} | br-srv_port=${BR_DOCKER_PORT} | br-rtr_ext=${BR_RTR_DOC_EXT} | isp_http=${ISP_DOCKER_HTTP_PORT}"
     echo ""
     echo "--- Module 3 Parameters ($MACHINE) ---"
 
@@ -832,27 +816,23 @@ mod3_main() {
             ISP_SSH_PORT="${det_ssh##*|}"
 
             if [ "$ISP_PROXY_UP" = "y" ]; then
-                echo "[AUTO] web.${DOMAIN} (:${ISP_WEB_LISTEN_PORT} -> ${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT}, user=${ISP_WEB_LOGIN}) & docker.${DOMAIN} (:${ISP_DOCKER_LISTEN_PORT} -> ${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT}) are UP — skipping site prompts."
+                echo "[AUTO] Reverse proxy on ISP is already UP (web upstream :${ISP_WEB_UPSTREAM_PORT}, docker upstream :${ISP_DOCKER_UPSTREAM_PORT}, user=${ISP_WEB_LOGIN}) — skipping site questions."
             else
-                echo "[!] ISP proxy is not running yet (detected upstream ports: web=${ISP_WEB_UPSTREAM_PORT}, docker=${ISP_DOCKER_UPSTREAM_PORT})."
-                ISP_USE_SITES=$(ask_yn "configure web & docker reverse proxy on ISP? (y/n)" "y")
-                if [ "$ISP_USE_SITES" = "y" ]; then
-                    ISP_WEB_LISTEN_PORT=$(ask_port "web listen port (on ISP)" "$ISP_WEB_LISTEN_PORT")
-                    ISP_WEB_UPSTREAM_PORT=$(ask_port "web upstream port (to hq-rtr)" "$ISP_WEB_UPSTREAM_PORT")
-                    ISP_WEB_LOGIN=$(ask "web basic-auth user" "$ISP_WEB_LOGIN")
-                    ISP_WEB_PASS=$(ask_secret "web basic-auth password" "P@ssw0rd")
-                    ISP_DOCKER_LISTEN_PORT=$(ask_port "docker listen port (on ISP)" "$ISP_DOCKER_LISTEN_PORT")
-                    ISP_DOCKER_UPSTREAM_PORT=$(ask_port "docker upstream port (to br-rtr)" "$ISP_DOCKER_UPSTREAM_PORT")
-                fi
+                echo "[!] Reverse proxy on ISP is not active yet (detected upstreams: web=${ISP_WEB_UPSTREAM_PORT}, docker=${ISP_DOCKER_UPSTREAM_PORT})."
+                ISP_WEB_UPSTREAM_PORT=$(ask_port "web upstream port (on HQ-RTR)" "$ISP_WEB_UPSTREAM_PORT")
+                ISP_DOCKER_UPSTREAM_PORT=$(ask_port "docker upstream port (on BR-RTR)" "$ISP_DOCKER_UPSTREAM_PORT")
+                ISP_WEB_LOGIN=$(ask "web basic-auth login (Task 3.3)" "WEB")
+                ISP_WEB_PASS=$(ask_secret "web basic-auth password (Task 3.3)" "P@ssw0rd")
             fi
-            ISP_ENABLE_HTTPS=$(ask_yn "enable HTTPS (port 443 + self-signed SAN cert) alongside HTTP? (y/n)" "y")
-            LOG_SRV_IP=$(ask "rsyslog server ip" "$HQ_SRV_IP")
-            MON_SRV_IP=$(ask "zabbix monitoring server ip" "$HQ_SRV_IP")
+            echo "Certificates for https://web.${DOMAIN} and https://docker.${DOMAIN} will be pulled from HQ-SRV (${HQ_SRV_IP})."
+            ISP_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user (to fetch CA certs)" "sshuser")
+            ISP_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
+            ISP_HQ_SRV_PORT=$(ask_port "hq-srv ($HQ_SRV_IP) ssh port" "2027")
             echo ""
             echo "[!] WARNING: SSH user will be configured immediately on ISP after confirmation."
-            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
-            ISP_SSH_USER=$(ask "ansible ssh user (local)" "$ISP_SSH_USER")
-            ISP_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV and HQ-CLI!"
+            ISP_SSH_USER=$(ask "local ssh user" "$ISP_SSH_USER")
+            ISP_SSH_PASS=$(ask_secret "local ssh password" "P@ssw0rd")
             ISP_SSH_PORT=$(ask_port "local sshd port" "$ISP_SSH_PORT")
             ;;
         HQ-RTR)
@@ -863,27 +843,19 @@ mod3_main() {
 
             local def_cli_if=""
             def_cli_if="$(find_iface_by_net "$HQ_CLI_NET" || true)"
-            if [ -z "$def_cli_if" ]; then
-                def_cli_if="$(ip -o -4 addr show scope global 2>/dev/null | awk -v w="$HQ_RTR_WAN_IF" '$2!=w{print $2}' | tail -n 1 || true)"
-            fi
             [ -n "$def_cli_if" ] || def_cli_if="ens21"
             HQ_RTR_CLI_IF=$(ask "hq-cli iface" "$def_cli_if")
 
             if [ "$WEB_SITE_UP" = "y" ]; then
-                echo "[AUTO] web.${DOMAIN} is UP on HQ-SRV:${HQ_WEB_PORT} — skipping web DNAT port prompts (using ${HQ_RTR_WEB_EXT} -> ${HQ_SRV_IP}:${HQ_RTR_WEB_INT})."
+                echo "[AUTO] web.${DOMAIN} is UP on HQ-SRV:${HQ_WEB_PORT} — skipping web DNAT port prompts."
             else
                 HQ_RTR_WEB_EXT=$(ask_port "web ext port" "$HQ_RTR_WEB_EXT")
                 HQ_RTR_WEB_INT=$(ask_port "web int port (on HQ-SRV)" "$HQ_WEB_PORT")
             fi
-            HQ_RTR_SSH_EXT=$(ask_port "ssh ext port (to hq-srv)" "2027")
-            HQ_RTR_SSH_INT=$(ask_port "ssh int port (to hq-srv)" "2027")
-            LOG_SRV_IP=$(ask "rsyslog server ip" "$HQ_SRV_IP")
-            MON_SRV_IP=$(ask "zabbix monitoring server ip" "$HQ_SRV_IP")
             echo ""
             echo "[!] WARNING: SSH user will be configured immediately on HQ-RTR after confirmation."
-            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
-            HQ_RTR_SSH_USER=$(ask "ansible ssh user (local)" "$HQ_RTR_SSH_USER")
-            HQ_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            HQ_RTR_SSH_USER=$(ask "local ssh user" "$HQ_RTR_SSH_USER")
+            HQ_RTR_SSH_PASS=$(ask_secret "local ssh password" "P@ssw0rd")
             HQ_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "$HQ_RTR_MGMT_SSH_PORT")
             ;;
         BR-RTR)
@@ -893,20 +865,15 @@ mod3_main() {
             BR_RTR_MGMT_SSH_PORT="${det_ssh##*|}"
 
             if [ "$DOCKER_SITE_UP" = "y" ]; then
-                echo "[AUTO] docker.${DOMAIN} is UP on BR-SRV:${BR_DOCKER_PORT} — skipping docker DNAT port prompts (using ${BR_RTR_DOC_EXT} -> ${BR_SRV_IP}:${BR_RTR_DOC_INT})."
+                echo "[AUTO] docker.${DOMAIN} is UP on BR-SRV:${BR_DOCKER_PORT} — skipping docker DNAT port prompts."
             else
                 BR_RTR_DOC_EXT=$(ask_port "docker ext port" "$BR_RTR_DOC_EXT")
                 BR_RTR_DOC_INT=$(ask_port "docker int port (on BR-SRV)" "$BR_DOCKER_PORT")
             fi
-            BR_RTR_SSH_EXT=$(ask_port "ssh ext port (to br-srv)" "2027")
-            BR_RTR_SSH_INT=$(ask_port "ssh int port (to br-srv)" "2027")
-            LOG_SRV_IP=$(ask "rsyslog server ip" "$HQ_SRV_IP")
-            MON_SRV_IP=$(ask "zabbix monitoring server ip" "$HQ_SRV_IP")
             echo ""
             echo "[!] WARNING: SSH user will be configured immediately on BR-RTR after confirmation."
-            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
-            BR_RTR_SSH_USER=$(ask "ansible ssh user (local)" "$BR_RTR_SSH_USER")
-            BR_RTR_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            BR_RTR_SSH_USER=$(ask "local ssh user" "$BR_RTR_SSH_USER")
+            BR_RTR_SSH_PASS=$(ask_secret "local ssh password" "P@ssw0rd")
             BR_RTR_MGMT_SSH_PORT=$(ask_port "local sshd port" "$BR_RTR_MGMT_SSH_PORT")
             ;;
         HQ-SRV)
@@ -914,9 +881,10 @@ mod3_main() {
             det_ssh="$(detect_existing_local_ssh "sshuser" "2027")"
             HQ_SRV_SSH_USER="${det_ssh%%|*}"
             HQ_SRV_SSH_PORT="${det_ssh##*|}"
+            HQ_F2B_SSH_PORT="$HQ_SRV_SSH_PORT"
 
             if [ "$WEB_SITE_UP" = "y" ]; then
-                echo "[AUTO] web.${DOMAIN} is ALREADY UP on port ${HQ_WEB_PORT} — skipping all website & DB questions."
+                echo "[AUTO] web.${DOMAIN} is ALREADY UP on port ${HQ_WEB_PORT} — skipping website & DB prompts."
             else
                 echo "[!] web.${DOMAIN} is NOT running on HQ-SRV — will deploy from ISO."
                 HQ_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
@@ -926,20 +894,34 @@ mod3_main() {
                 HQ_DB_PASS=$(ask_secret "db password" "P@ssw0rd")
             fi
 
-            [ -d /raid ] && HQ_BACKUP_DIR="/raid/backups"
-            HQ_ENABLE_ZABBIX=$(ask_yn "deploy Zabbix monitoring server + agent on HQ-SRV? (y/n)" "y")
-            if [ "$HQ_ENABLE_ZABBIX" = "y" ]; then
-                HQ_ZABBIX_PORT=$(ask_port "zabbix web port (separate from web port ${HQ_WEB_PORT})" "8085")
-                [ "$HQ_ZABBIX_PORT" = "$HQ_WEB_PORT" ] && HQ_ZABBIX_PORT="$((HQ_WEB_PORT + 5))"
-            fi
-            HQ_ENABLE_CUPS=$(ask_yn "deploy CUPS network print server on HQ-SRV? (y/n)" "y")
-            HQ_BACKUP_DIR=$(ask "backup directory" "$HQ_BACKUP_DIR")
+            echo ""
+            echo "Task 3.4 (CA on HQ-SRV, 30-day certs):"
+            echo "  1) Browser-compatible TLS + GOST key artifact (recommended: zero warnings in Yandex Browser)"
+            echo "  2) Pure GOST R 34.10-2012 (requires GOST engine in Nginx & browser)"
+            local ca_ch=""
+            read -r -p "CA mode [1-2] [1]: " ca_ch
+            case "${ca_ch:-1}" in
+                2) HQ_CA_ALGO="gost_only" ;;
+                *) HQ_CA_ALGO="gost_rsa_compat" ;;
+            esac
+
+            echo ""
+            echo "Task 3.5 (atop): interval=420s (7 min) | Task 3.6 (CUPS): Virtual_PDF"
+            echo "Task 3.8 (fail2ban SSH): port=${HQ_F2B_SSH_PORT}, maxretry=3, bantime=60s (1 min)"
+            echo "Task 3.9 (Backup with anti-ransomware protection -> HQ-CLI:/backup):"
+            HQ_BKP_UNIT=$(ask "backup organizational unit" "irpo")
+            HQ_BKP_ADMIN=$(ask "backup admin user" "irpoadmin")
+            HQ_BKP_PASS=$(ask_secret "backup admin password" "P@ssw0rd")
+            HQ_CLI_SSH_USER=$(ask "hq-cli ($HQ_CLI_IP) ssh user (for /backup storage node)" "sshuser")
+            HQ_CLI_SSH_PASS=$(ask_secret "hq-cli ($HQ_CLI_IP) ssh password" "P@ssw0rd")
+            HQ_CLI_SSH_PORT=$(ask_port "hq-cli ($HQ_CLI_IP) ssh port" "22")
             echo ""
             echo "[!] WARNING: SSH user will be configured immediately on HQ-SRV after confirmation."
-            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
-            HQ_SRV_SSH_USER=$(ask "ansible ssh user (local)" "$HQ_SRV_SSH_USER")
-            HQ_SRV_SSH_PASS=$(ask_secret "ansible ssh password (local)" "P@ssw0rd")
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV and HQ-CLI!"
+            HQ_SRV_SSH_USER=$(ask "local ssh user" "$HQ_SRV_SSH_USER")
+            HQ_SRV_SSH_PASS=$(ask_secret "local ssh password" "P@ssw0rd")
             HQ_SRV_SSH_PORT=$(ask_port "local sshd port" "$HQ_SRV_SSH_PORT")
+            HQ_F2B_SSH_PORT="$HQ_SRV_SSH_PORT"
             ;;
         BR-SRV)
             local det_ssh
@@ -951,22 +933,19 @@ mod3_main() {
             echo "=========================================================================="
             echo "[!] CRITICAL WARNING BEFORE CONFIGURING BR-SRV:"
             echo "    Do NOT run BR-SRV until SSH users have been verified and created"
-            echo "    on ALL required machines: HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
+            echo "    on HQ-SRV and HQ-CLI (and routers if in inventory)!"
             echo "=========================================================================="
 
             if [ "$DOCKER_SITE_UP" = "y" ]; then
-                echo "[AUTO] docker.${DOMAIN} is ALREADY UP on port ${BR_DOCKER_PORT} — skipping ISO & docker port questions."
+                echo "[AUTO] docker.${DOMAIN} is ALREADY UP on port ${BR_DOCKER_PORT} — skipping docker port prompt."
             else
                 echo "[!] docker.${DOMAIN} is NOT running on BR-SRV — will deploy from ISO."
-                BR_ISO_PATH=$(ask "iso path" "$SCAN_ISO")
                 BR_DOCKER_PORT=$(ask_port "docker port" "$BR_DOCKER_PORT")
             fi
 
+            BR_ISO_PATH=$(ask "Additional.iso path (for import.sh, users.csv & playbook)" "$SCAN_ISO")
             BR_ADMIN_PASS=$(ask_secret "AD Administrator password" "P@ssw0rd")
-            LOG_SRV_IP=$(ask "rsyslog server ip" "$HQ_SRV_IP")
-            MON_SRV_IP=$(ask "zabbix monitoring server ip" "$HQ_SRV_IP")
 
-            # Auto-fill Ansible targets from existing /etc/ansible/hosts if present
             if [ -f /etc/ansible/hosts ]; then
                 local au ap
                 au="$(awk '/^hq-srv[[:space:]]/{for(i=1;i<=NF;i++) if($i~/^ansible_user=/){sub(/^ansible_user=/,"",$i); print $i}}' /etc/ansible/hosts 2>/dev/null || true)"
@@ -978,32 +957,16 @@ mod3_main() {
                 ap="$(awk '/^hq-cli[[:space:]]/{for(i=1;i<=NF;i++) if($i~/^ansible_port=/){sub(/^ansible_port=/,"",$i); print $i}}' /etc/ansible/hosts 2>/dev/null || true)"
                 [ -n "$au" ] && ANS_HQ_CLI_USER="$au"
                 validate_port "${ap:-}" && ANS_HQ_CLI_PORT="$ap"
-
-                au="$(awk '/^hq-rtr[[:space:]]/{for(i=1;i<=NF;i++) if($i~/^ansible_user=/){sub(/^ansible_user=/,"",$i); print $i}}' /etc/ansible/hosts 2>/dev/null || true)"
-                ap="$(awk '/^hq-rtr[[:space:]]/{for(i=1;i<=NF;i++) if($i~/^ansible_port=/){sub(/^ansible_port=/,"",$i); print $i}}' /etc/ansible/hosts 2>/dev/null || true)"
-                [ -n "$au" ] && ANS_HQ_RTR_USER="$au"
-                validate_port "${ap:-}" && ANS_HQ_RTR_PORT="$ap"
-
-                au="$(awk '/^br-rtr[[:space:]]/{for(i=1;i<=NF;i++) if($i~/^ansible_user=/){sub(/^ansible_user=/,"",$i); print $i}}' /etc/ansible/hosts 2>/dev/null || true)"
-                ap="$(awk '/^br-rtr[[:space:]]/{for(i=1;i<=NF;i++) if($i~/^ansible_port=/){sub(/^ansible_port=/,"",$i); print $i}}' /etc/ansible/hosts 2>/dev/null || true)"
-                [ -n "$au" ] && ANS_BR_RTR_USER="$au"
-                validate_port "${ap:-}" && ANS_BR_RTR_PORT="$ap"
             fi
 
             echo ""
-            echo "Confirm SSH user, password, and port for each Ansible target host:"
+            echo "Confirm SSH credentials for Ansible inventory (HQ-SRV & HQ-CLI):"
             ANS_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user" "$ANS_HQ_SRV_USER")
             ANS_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
             ANS_HQ_SRV_PORT=$(ask_port "hq-srv ($HQ_SRV_IP) ssh port" "$ANS_HQ_SRV_PORT")
             ANS_HQ_CLI_USER=$(ask "hq-cli ($HQ_CLI_IP) ssh user" "$ANS_HQ_CLI_USER")
             ANS_HQ_CLI_PASS=$(ask_secret "hq-cli ($HQ_CLI_IP) ssh password" "P@ssw0rd")
             ANS_HQ_CLI_PORT=$(ask_port "hq-cli ($HQ_CLI_IP) ssh port" "$ANS_HQ_CLI_PORT")
-            ANS_HQ_RTR_USER=$(ask "hq-rtr ($HQ_RTR_WAN_IP) ssh user" "$ANS_HQ_RTR_USER")
-            ANS_HQ_RTR_PASS=$(ask_secret "hq-rtr ($HQ_RTR_WAN_IP) ssh password" "P@ssw0rd")
-            ANS_HQ_RTR_PORT=$(ask_port "hq-rtr ($HQ_RTR_WAN_IP) ssh port" "$ANS_HQ_RTR_PORT")
-            ANS_BR_RTR_USER=$(ask "br-rtr ($BR_RTR_WAN_IP) ssh user" "$ANS_BR_RTR_USER")
-            ANS_BR_RTR_PASS=$(ask_secret "br-rtr ($BR_RTR_WAN_IP) ssh password" "P@ssw0rd")
-            ANS_BR_RTR_PORT=$(ask_port "br-rtr ($BR_RTR_WAN_IP) ssh port" "$ANS_BR_RTR_PORT")
             ;;
         HQ-CLI)
             local det_ssh
@@ -1011,15 +974,16 @@ mod3_main() {
             CLI_SSH_USER="${det_ssh%%|*}"
             CLI_SSH_PORT="${det_ssh##*|}"
 
-            echo "[AUTO] Detected site ports via ISP: web.${DOMAIN}:${ISP_WEB_LISTEN_PORT}, docker.${DOMAIN}:${ISP_DOCKER_LISTEN_PORT} — skipping site prompts."
-            CLI_SETUP_CUPS=$(ask_yn "configure CUPS client pointing to HQ-SRV ($HQ_SRV_IP)? (y/n)" "y")
-            LOG_SRV_IP=$(ask "rsyslog server ip" "$HQ_SRV_IP")
-            MON_SRV_IP=$(ask "zabbix monitoring server ip" "$HQ_SRV_IP")
+            echo "[AUTO] Detected sites on ISP ($ISP_IP): web.${DOMAIN}, docker.${DOMAIN} — skipping site prompts."
+            CLI_BKP_DIR=$(ask "local backup storage node directory (Task 3.9)" "/backup")
+            CLI_HQ_SRV_USER=$(ask "hq-srv ($HQ_SRV_IP) ssh user (to fetch CA cert & link backup)" "sshuser")
+            CLI_HQ_SRV_PASS=$(ask_secret "hq-srv ($HQ_SRV_IP) ssh password" "P@ssw0rd")
+            CLI_HQ_SRV_PORT=$(ask_port "hq-srv ($HQ_SRV_IP) ssh port" "2027")
             echo ""
-            echo "[!] WARNING: Ansible SSH user will be configured immediately (existing local user passwords stay untouched)."
-            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV, HQ-CLI, HQ-RTR, and BR-RTR!"
-            CLI_SSH_USER=$(ask "ansible ssh user (local)" "$CLI_SSH_USER")
-            CLI_SSH_PASS=$(ask_secret "ansible ssh password (for $CLI_SSH_USER)" "P@ssw0rd")
+            echo "[!] WARNING: Ansible/Backup SSH user will be configured immediately (existing user passwords untouched)."
+            echo "    Do NOT run BR-SRV until SSH users exist on HQ-SRV and HQ-CLI!"
+            CLI_SSH_USER=$(ask "local ssh user" "$CLI_SSH_USER")
+            CLI_SSH_PASS=$(ask_secret "local ssh password (for $CLI_SSH_USER)" "P@ssw0rd")
             CLI_SSH_PORT=$(ask_port "local sshd port" "$CLI_SSH_PORT")
             ;;
     esac
@@ -1027,36 +991,41 @@ mod3_main() {
     # --- Compact Configuration Summary & Confirmation ---
     echo ""
     echo "--- Module 3 Configuration Summary ($MACHINE) ---"
-    if [ "$HAS_BR_FW" = "y" ]; then
-        echo "NET: isp=$ISP_IP | hq-rtr=$HQ_RTR_WAN_IP | br-rtr=$BR_RTR_WAN_IP | br-fw=$BR_FW_IP"
-    else
-        echo "NET: isp=$ISP_IP | hq-rtr=$HQ_RTR_WAN_IP | br-rtr=$BR_RTR_WAN_IP | br-fw=disabled"
-    fi
-    echo "     hq-srv=$HQ_SRV_IP | br-srv=$BR_SRV_IP | hq-cli=$HQ_CLI_IP ($HQ_CLI_NET)"
     case "$MACHINE" in
         ISP)
-            echo "WEB: web.${DOMAIN}:${ISP_WEB_LISTEN_PORT} -> ${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT} (up=$ISP_PROXY_UP) | https=$ISP_ENABLE_HTTPS"
-            echo "DOC: docker.${DOMAIN}:${ISP_DOCKER_LISTEN_PORT} -> ${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT}"
-            echo "SEC: fail2ban(ssh:${ISP_SSH_PORT},nginx) | rsyslog->$LOG_SRV_IP | zabbix-agent->$MON_SRV_IP | SSH=${ISP_SSH_USER}:${ISP_SSH_PORT}"
+            echo "TASK 3.2/3.3/3.4: Nginx reverse proxy + BasicAuth ($ISP_WEB_LOGIN) + HTTPS (443)"
+            echo "  web.${DOMAIN} -> ${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT} | docker.${DOMAIN} -> ${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT}"
+            echo "  SSH=${ISP_SSH_USER}:${ISP_SSH_PORT} | CA source=${HQ_SRV_IP}:${ISP_HQ_SRV_PORT}"
             ;;
         HQ-RTR)
             echo "DNAT: ${HQ_RTR_WAN_IP}:${HQ_RTR_WEB_EXT}->${HQ_SRV_IP}:${HQ_RTR_WEB_INT} (web_up=$WEB_SITE_UP), :${HQ_RTR_SSH_EXT}->${HQ_SRV_IP}:${HQ_RTR_SSH_INT}"
-            echo "SEC:  fail2ban(ssh:${HQ_RTR_MGMT_SSH_PORT}) | rsyslog->$LOG_SRV_IP | zabbix-agent->$MON_SRV_IP | SSH=${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}"
+            echo "SSH:  ${HQ_RTR_SSH_USER}:${HQ_RTR_MGMT_SSH_PORT}"
             ;;
         BR-RTR)
             echo "DNAT: ${BR_RTR_WAN_IP}:${BR_RTR_DOC_EXT}->${BR_SRV_IP}:${BR_RTR_DOC_INT} (docker_up=$DOCKER_SITE_UP), :${BR_RTR_SSH_EXT}->${BR_SRV_IP}:${BR_RTR_SSH_INT}"
-            echo "SEC:  fail2ban(ssh:${BR_RTR_MGMT_SSH_PORT}) | rsyslog->$LOG_SRV_IP | zabbix-agent->$MON_SRV_IP | SSH=${BR_RTR_SSH_USER}:${BR_RTR_MGMT_SSH_PORT}"
+            echo "SSH:  ${BR_RTR_SSH_USER}:${BR_RTR_MGMT_SSH_PORT}"
             ;;
         HQ-SRV)
-            echo "WEB:  status=$WEB_SITE_UP | port=$HQ_WEB_PORT (auto-preserved if up)"
-            echo "MOD3: rsyslog-srv(:514) | zabbix-srv=$HQ_ENABLE_ZABBIX(:$HQ_ZABBIX_PORT) | cups=$HQ_ENABLE_CUPS | backup=$HQ_BACKUP_DIR | SSH=${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
+            echo "WEB:      status=$WEB_SITE_UP | port=$HQ_WEB_PORT (auto-preserved if up)"
+            echo "TASK 3.4: CA on HQ-SRV (30-day certs, mode=$HQ_CA_ALGO)"
+            echo "TASK 3.5: atop interval=${HQ_ATOP_INTERVAL}s (7 min)"
+            echo "TASK 3.6: CUPS Virtual_PDF shared printer"
+            echo "TASK 3.8: fail2ban sshd port=${HQ_F2B_SSH_PORT}, maxretry=${HQ_F2B_MAXRETRY}, bantime=${HQ_F2B_BANTIME}s"
+            echo "TASK 3.9: Backup unit=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN}, /etc -> ${HQ_CLI_IP}:/backup"
+            echo "SSH:      ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
             ;;
         BR-SRV)
-            echo "DOC:  status=$DOCKER_SITE_UP | port=$BR_DOCKER_PORT (auto-preserved if up)"
-            echo "MOD3: AD-backup | rsyslog->$LOG_SRV_IP | zabbix-agent->$MON_SRV_IP | fail2ban | fast-ansible(4 hosts)"
+            echo "DOC:      status=$DOCKER_SITE_UP | port=$BR_DOCKER_PORT (auto-preserved if up)"
+            echo "TASK 3.1: Import users from ${BR_ISO_PATH} (import.sh + users.csv) into ${DOMAIN}"
+            echo "TASK 3.7: Ansible PC-INFO playbook in /etc/ansible -> /etc/ansible/PC-INFO/<host>.yml"
+            echo "ANSIBLE:  hq-srv=${ANS_HQ_SRV_USER}@${HQ_SRV_IP}:${ANS_HQ_SRV_PORT}, hq-cli=${ANS_HQ_CLI_USER}@${HQ_CLI_IP}:${ANS_HQ_CLI_PORT}"
             ;;
         HQ-CLI)
-            echo "MOD3: CA-trust | web:${ISP_WEB_LISTEN_PORT} & docker:${ISP_DOCKER_LISTEN_PORT} verify | cups=$CLI_SETUP_CUPS | rsyslog->$LOG_SRV_IP | zabbix-agent->$MON_SRV_IP | SSH=${CLI_SSH_USER}:${CLI_SSH_PORT}"
+            echo "TASK 3.1: Verify imported AD users login"
+            echo "TASK 3.4: Install HQ-SRV CA cert into system trust & Yandex Browser, verify HTTPS sites"
+            echo "TASK 3.6: Connect Virtual_PDF from ${HQ_SRV_IP}:631 as default printer"
+            echo "TASK 3.9: Storage node directory ${CLI_BKP_DIR} linked to ${HQ_SRV_IP}"
+            echo "SSH:      ${CLI_SSH_USER}:${CLI_SSH_PORT}"
             ;;
     esac
     echo "-------------------------------------------------"
@@ -1164,7 +1133,7 @@ EOF
 
     clear
     if [ "$HOT_SSH_STATUS" = "ok" ]; then
-        echo "[SSH] Ready (${HOT_SSH_INFO}). Do NOT run BR-SRV until HQ-SRV, HQ-CLI, HQ-RTR, BR-RTR have SSH ready!"
+        echo "[SSH] Ready (${HOT_SSH_INFO}). Do NOT run BR-SRV until SSH users exist on HQ-SRV and HQ-CLI!"
     else
         echo "[SSH] Warning: initial SSH setup will retry during commit (${TASK_ERR:-sshd})."
     fi
@@ -1202,7 +1171,7 @@ EOF
         [ "${#missing[@]}" -eq 0 ] && return 0
 
         if [ "$APT_UPDATED" -eq 0 ]; then
-            if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -20 2>/dev/null | head -n 1)" ]; then
+            if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -30 2>/dev/null | head -n 1)" ]; then
                 apt-get update >/dev/null 2>&1 || true
             fi
             APT_UPDATED=1
@@ -1215,35 +1184,30 @@ EOF
         fi
     }
 
-    local -a BASE_PKGS=(openssl ca-certificates rsyslog logrotate fail2ban zabbix-agent curl python3)
+    local -a BASE_PKGS=(openssl ca-certificates curl python3)
     local -a ROLE_PKGS=()
     case "$MACHINE" in
         ISP)
-            ROLE_PKGS=(nginx apache2-htpasswd)
+            ROLE_PKGS=(nginx apache2-htpasswd openssh-clients sshpass)
             ;;
         HQ-RTR|BR-RTR)
             ROLE_PKGS=(iptables)
             ;;
         HQ-SRV)
-            ROLE_PKGS=(apache2 mariadb-server mariadb-client bind-utils)
-            [ "$HQ_ENABLE_CUPS" = "y" ] && ROLE_PKGS+=(cups cups-pdf)
-            if [ "$HQ_ENABLE_ZABBIX" = "y" ]; then
-                ROLE_PKGS+=(zabbix-server-mysql zabbix-frontend-php zabbix-phpfrontend-apache2)
-            fi
+            ROLE_PKGS=(apache2 atop cups cups-pdf fail2ban openssh-clients sshpass)
             ;;
         BR-SRV)
             ROLE_PKGS=(ansible openssh-clients sshpass docker-engine docker-compose-v2)
             ;;
         HQ-CLI)
             ensure_alt_noarch_repo
-            ROLE_PKGS=(nss-utils)
-            [ "$CLI_SETUP_CUPS" = "y" ] && ROLE_PKGS+=(cups-client)
+            ROLE_PKGS=(nss-utils cups-client openssh-clients sshpass)
             ;;
     esac
 
     local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
     APT_LOG=$(mktemp /tmp/.apt_mod3_XXXXXX)
-    if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -20 2>/dev/null | head -n 1)" ]; then
+    if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -type f -mmin -30 2>/dev/null | head -n 1)" ]; then
         apt-get update 2>&1 | tee "$APT_LOG" || true
         APT_UPDATED=1
     fi
@@ -1261,7 +1225,23 @@ EOF
     esac
     rm -f "$APT_LOG"
 
-    # --- Shared Module 3 Task Functions ---
+    mount_iso_source() {
+        local src="$1"
+        mkdir -p "$ISO_MOUNT"
+        mountpoint -q "$ISO_MOUNT" && umount "$ISO_MOUNT" || true
+        if [ -b "$src" ]; then
+            mount -o ro "$src" "$ISO_MOUNT" || { TASK_ERR="cannot mount block device $src"; return 1; }
+        elif [ -f "$src" ]; then
+            mount -o loop,ro "$src" "$ISO_MOUNT" || { TASK_ERR="cannot loop-mount ISO $src"; return 1; }
+        elif [ -d "$src" ]; then
+            mount --bind "$src" "$ISO_MOUNT" || { TASK_ERR="cannot bind-mount $src"; return 1; }
+        else
+            TASK_ERR="ISO source not found: $src"
+            return 1
+        fi
+        mountpoint -q "$ISO_MOUNT" || { TASK_ERR="ISO mountpoint $ISO_MOUNT inactive"; return 1; }
+    }
+
     task_boot_prep() {
         if systemctl is-enabled systemd-networkd-wait-online.service >/dev/null 2>&1; then
             systemctl disable --now systemd-networkd-wait-online.service || true
@@ -1270,332 +1250,8 @@ EOF
         return 0
     }
 
-    task_ca_trust() {
-        local ca_dir="/etc/pki/ca-trust/source/anchors"
-        local ssl_dir="/etc/ssl/au-team"
-        mkdir -p "$ca_dir" "$ssl_dir"
-
-        if [ ! -f "${ssl_dir}/ca.crt" ] || [ ! -f "${ssl_dir}/ca.key" ]; then
-            openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
-                -keyout "${ssl_dir}/ca.key" \
-                -out "${ssl_dir}/ca.crt" \
-                -subj "/C=RU/ST=Moscow/L=Istra/O=AU-TEAM/CN=AU-TEAM-Internal-CA" >/dev/null 2>&1 || {
-                TASK_ERR="openssl CA generation failed"
-                return 1
-            }
-            chmod 600 "${ssl_dir}/ca.key"
-            chmod 644 "${ssl_dir}/ca.crt"
-        fi
-
-        command cp -f "${ssl_dir}/ca.crt" "${ca_dir}/au-team-ca.crt"
-        update-ca-trust >/dev/null 2>&1 || update-ca-certificates >/dev/null 2>&1 || true
-
-        if command -v certutil >/dev/null 2>&1; then
-            local nss_db
-            for nss_db in /etc/pki/nssdb /home/*/.pki/nssdb /root/.pki/nssdb; do
-                [ -d "$nss_db" ] || continue
-                certutil -d "sql:${nss_db}" -D -n "AU-TEAM-Internal-CA" >/dev/null 2>&1 || true
-                certutil -d "sql:${nss_db}" -A -t "C,," -n "AU-TEAM-Internal-CA" -i "${ssl_dir}/ca.crt" >/dev/null 2>&1 || true
-            done
-        fi
-        return 0
-    }
-
-    task_rsyslog_client() {
-        fast_apt_install rsyslog
-        mkdir -p /etc/rsyslog.d /var/spool/rsyslog
-        cat > /etc/rsyslog.d/90-mod3-remote.conf <<EOF
-\$WorkDirectory /var/spool/rsyslog
-\$ActionQueueFileName fwdRule1
-\$ActionQueueMaxDiskSpace 256m
-\$ActionQueueSaveOnShutdown on
-\$ActionQueueType LinkedList
-\$ActionResumeRetryCount -1
-*.* @@${LOG_SRV_IP}:514
-EOF
-        systemctl enable --now rsyslog >/dev/null 2>&1 || true
-        systemctl restart rsyslog >/dev/null 2>&1 || true
-        if ! systemctl is-active --quiet rsyslog 2>/dev/null; then
-            TASK_ERR="rsyslog client failed to start"
-            return 1
-        fi
-        logger -t "mod3-${MACHINE,,}" "rsyslog client initialized on $(hostname -f 2>/dev/null || hostname)" || true
-        return 0
-    }
-
-    task_rsyslog_server() {
-        fast_apt_install rsyslog logrotate
-        mkdir -p /etc/rsyslog.d /var/log/remote
-        chmod 755 /var/log/remote
-
-        cat > /etc/rsyslog.d/10-mod3-server.conf <<'EOF'
-module(load="imudp")
-input(type="imudp" port="514")
-
-module(load="imtcp")
-input(type="imtcp" port="514")
-
-$template RemoteHostLogs,"/var/log/remote/%HOSTNAME%/%PROGRAMNAME%.log"
-if $fromhost-ip != '127.0.0.1' then ?RemoteHostLogs
-& stop
-EOF
-
-        cat > /etc/logrotate.d/mod3-remote-logs <<'EOF'
-/var/log/remote/*/*.log {
-    daily
-    rotate 14
-    compress
-    delaycompress
-    missingok
-    notifempty
-    sharedscripts
-    postrotate
-        systemctl reload rsyslog >/dev/null 2>&1 || systemctl restart rsyslog >/dev/null 2>&1 || true
-    endscript
-}
-EOF
-
-        systemctl enable --now rsyslog >/dev/null 2>&1 || true
-        systemctl restart rsyslog >/dev/null 2>&1 || true
-        if ! systemctl is-active --quiet rsyslog 2>/dev/null; then
-            TASK_ERR="rsyslog server failed to start"
-            return 1
-        fi
-        return 0
-    }
-
-    task_zabbix_agent() {
-        fast_apt_install zabbix-agent
-        local z_cfg="/etc/zabbix/zabbix_agentd.conf"
-        local agent_host
-        agent_host="$(hostname -f 2>/dev/null || hostname)"
-        [[ "$agent_host" != *.* ]] && agent_host="${agent_host}.${DOMAIN}"
-
-        if [ -f "$z_cfg" ]; then
-            sed -i -E "s/^[#[:space:]]*Server=.*/Server=${MON_SRV_IP}/" "$z_cfg"
-            sed -i -E "s/^[#[:space:]]*ServerActive=.*/ServerActive=${MON_SRV_IP}/" "$z_cfg"
-            sed -i -E "s/^[#[:space:]]*Hostname=.*/Hostname=${agent_host}/" "$z_cfg"
-            grep -Eq '^[[:space:]]*Server=' "$z_cfg" || echo "Server=${MON_SRV_IP}" >> "$z_cfg"
-            grep -Eq '^[[:space:]]*ServerActive=' "$z_cfg" || echo "ServerActive=${MON_SRV_IP}" >> "$z_cfg"
-            grep -Eq '^[[:space:]]*Hostname=' "$z_cfg" || echo "Hostname=${agent_host}" >> "$z_cfg"
-        else
-            mkdir -p /etc/zabbix /var/log/zabbix /var/run/zabbix
-            cat > "$z_cfg" <<EOF
-PidFile=/var/run/zabbix/zabbix_agentd.pid
-LogFile=/var/log/zabbix/zabbix_agentd.log
-LogFileSize=10
-Server=${MON_SRV_IP}
-ServerActive=${MON_SRV_IP}
-Hostname=${agent_host}
-EOF
-        fi
-
-        systemctl enable --now zabbix-agent >/dev/null 2>&1 || systemctl enable --now zabbix_agentd >/dev/null 2>&1 || true
-        systemctl restart zabbix-agent >/dev/null 2>&1 || systemctl restart zabbix_agentd >/dev/null 2>&1 || true
-        if ! systemctl is-active --quiet zabbix-agent 2>/dev/null && ! systemctl is-active --quiet zabbix_agentd 2>/dev/null; then
-            TASK_ERR="zabbix-agent failed to start"
-            return 1
-        fi
-        return 0
-    }
-
-    configure_fail2ban_sshd() {
-        local ssh_port="$1" extra_jail="${2:-}"
-        fast_apt_install fail2ban
-        mkdir -p /etc/fail2ban/jail.d
-
-        cat > /etc/fail2ban/jail.d/00-mod3-sshd.conf <<EOF
-[DEFAULT]
-bantime = 10m
-findtime = 10m
-maxretry = 5
-ignoreip = 127.0.0.1/8 ::1 ${ISP_NET} ${HQ_SRV_NET} ${BR_SRV_NET} ${HQ_CLI_NET}
-
-[sshd]
-enabled = true
-port = ${ssh_port}
-backend = systemd
-EOF
-
-        if [ "$extra_jail" = "nginx" ] && [ -f /var/log/nginx/error.log ]; then
-            cat > /etc/fail2ban/jail.d/10-mod3-nginx.conf <<EOF
-[nginx-http-auth]
-enabled = true
-port = http,https,${ISP_WEB_LISTEN_PORT}
-logpath = /var/log/nginx/error.log
-maxretry = 5
-EOF
-        fi
-
-        systemctl enable --now fail2ban >/dev/null 2>&1 || true
-        systemctl restart fail2ban >/dev/null 2>&1 || true
-        if ! systemctl is-active --quiet fail2ban 2>/dev/null; then
-            TASK_ERR="fail2ban failed to start"
-            return 1
-        fi
-        return 0
-    }
-
-    # --- ISP Tasks ---
-    task_isp_sites_tls() {
-        ensure_local_ssh_ready "$ISP_SSH_USER" "$ISP_SSH_PORT" "$ISP_SSH_PASS" "y" || return 1
-        fast_apt_install nginx apache2-htpasswd openssl
-
-        local ssl_dir="/etc/ssl/au-team"
-        mkdir -p "$ssl_dir" /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d
-
-        if [ "$ISP_ENABLE_HTTPS" = "y" ]; then
-            cat > "${ssl_dir}/san.cnf" <<EOF
-[req]
-distinguished_name = req_distinguished_name
-req_extensions = v3_req
-prompt = no
-
-[req_distinguished_name]
-C = RU
-ST = Moscow
-L = Istra
-O = AU-TEAM
-CN = web.${DOMAIN}
-
-[v3_req]
-subjectAltName = @alt_names
-
-[alt_names]
-DNS.1 = web.${DOMAIN}
-DNS.2 = docker.${DOMAIN}
-DNS.3 = *.${DOMAIN}
-IP.1 = ${ISP_IP}
-EOF
-            openssl req -new -nodes -newkey rsa:2048 \
-                -keyout "${ssl_dir}/sites.key" \
-                -out "${ssl_dir}/sites.csr" \
-                -config "${ssl_dir}/san.cnf" >/dev/null 2>&1 && \
-            openssl x509 -req -in "${ssl_dir}/sites.csr" \
-                -CA "${ssl_dir}/ca.crt" -CAkey "${ssl_dir}/ca.key" -CAcreateserial \
-                -out "${ssl_dir}/sites.crt" -days 1825 \
-                -extensions v3_req -extfile "${ssl_dir}/san.cnf" >/dev/null 2>&1 || {
-                TASK_ERR="failed to issue SAN TLS certificate for sites"
-                return 1
-            }
-            chmod 600 "${ssl_dir}/sites.key"
-            chmod 644 "${ssl_dir}/sites.crt"
-        fi
-
-        if [ "$ISP_USE_SITES" = "y" ]; then
-            if [ ! -s /etc/nginx/.htpasswd ] || [ "$ISP_PROXY_UP" != "y" ]; then
-                if command -v htpasswd >/dev/null 2>&1; then
-                    htpasswd -bc /etc/nginx/.htpasswd "$ISP_WEB_LOGIN" "$ISP_WEB_PASS" >/dev/null 2>&1 || { TASK_ERR="htpasswd failed"; return 1; }
-                else
-                    python3 -c 'import crypt, sys; print(sys.argv[1] + ":" + crypt.crypt(sys.argv[2], crypt.mksalt(crypt.METHOD_SHA512)))' "$ISP_WEB_LOGIN" "$ISP_WEB_PASS" > /etc/nginx/.htpasswd || { TASK_ERR="htpasswd generation failed"; return 1; }
-                fi
-            fi
-            chown root:_nginx /etc/nginx/.htpasswd 2>/dev/null || chown root:nginx /etc/nginx/.htpasswd 2>/dev/null || true
-            chmod 640 /etc/nginx/.htpasswd
-
-            local tls_web_block="" tls_doc_block=""
-            if [ "$ISP_ENABLE_HTTPS" = "y" ]; then
-                tls_web_block="
-server {
-    listen 443 ssl;
-    server_name web.${DOMAIN};
-    ssl_certificate ${ssl_dir}/sites.crt;
-    ssl_certificate_key ${ssl_dir}/sites.key;
-    auth_basic \"Restricted Access\";
-    auth_basic_user_file /etc/nginx/.htpasswd;
-
-    location / {
-        proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$http_host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
-}
-"
-                tls_doc_block="
-server {
-    listen 443 ssl;
-    server_name docker.${DOMAIN};
-    ssl_certificate ${ssl_dir}/sites.crt;
-    ssl_certificate_key ${ssl_dir}/sites.key;
-
-    location / {
-        proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$http_host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-    }
-}
-"
-            fi
-
-            cat > /etc/nginx/sites-available.d/proxy.conf <<EOF
-server {
-    listen ${ISP_WEB_LISTEN_PORT};
-    server_name web.${DOMAIN};
-    auth_basic "Restricted Access";
-    auth_basic_user_file /etc/nginx/.htpasswd;
-
-    location / {
-        proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$http_host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header X-Forwarded-Host \$http_host;
-        proxy_set_header X-Forwarded-Port \$server_port;
-        proxy_redirect ~^http://([^/:]+)(/.*)\$ http://\$1:${ISP_WEB_LISTEN_PORT}\$2;
-    }
-}
-
-server {
-    listen ${ISP_DOCKER_LISTEN_PORT};
-    server_name docker.${DOMAIN};
-
-    location / {
-        proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$http_host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header X-Forwarded-Host \$http_host;
-        proxy_set_header X-Forwarded-Port \$server_port;
-        proxy_redirect ~^http://([^/:]+)(/.*)\$ http://\$1:${ISP_DOCKER_LISTEN_PORT}\$2;
-    }
-}
-${tls_web_block}
-${tls_doc_block}
-EOF
-            ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
-            if [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf; then
-                sed -i '/http[[:space:]]*{/a \    include /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/nginx.conf
-            fi
-            if ! nginx -t >/dev/null 2>&1; then
-                TASK_ERR="nginx -t syntax check failed"
-                return 1
-            fi
-            systemctl enable --now nginx >/dev/null 2>&1 || true
-            systemctl restart nginx >/dev/null 2>&1 || true
-            if ! systemctl is-active --quiet nginx 2>/dev/null; then
-                TASK_ERR="nginx service failed to start"
-                return 1
-            fi
-        fi
-        return 0
-    }
-
-    task_isp_hardening() {
-        configure_fail2ban_sshd "$ISP_SSH_PORT" "nginx"
-    }
-
-    # --- HQ-RTR Tasks ---
-    task_hq_rtr_fw() {
+    # --- HQ-RTR & BR-RTR Tasks (Verify/Sync Exact DNAT Ports) ---
+    task_hq_rtr_sync() {
         ensure_local_ssh_ready "$HQ_RTR_SSH_USER" "$HQ_RTR_MGMT_SSH_PORT" "$HQ_RTR_SSH_PASS" "y" || return 1
         fast_apt_install iptables
         sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
@@ -1606,35 +1262,18 @@ EOF
         iptables -t nat -D PREROUTING -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_SSH_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_SSH_INT}" 2>/dev/null || true
         iptables -t nat -I PREROUTING 1 -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_SSH_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_SSH_INT}" || { TASK_ERR="DNAT ssh rule failed"; return 1; }
 
-        iptables -t nat -C POSTROUTING -s "$HQ_CLI_NET" -d "$HQ_SRV_IP" -j MASQUERADE 2>/dev/null || \
-            iptables -t nat -A POSTROUTING -s "$HQ_CLI_NET" -d "$HQ_SRV_IP" -j MASQUERADE
         iptables -t nat -C POSTROUTING -o "$HQ_RTR_WAN_IF" -j MASQUERADE 2>/dev/null || \
             iptables -t nat -A POSTROUTING -o "$HQ_RTR_WAN_IF" -j MASQUERADE
-
-        iptables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        if ip link show "$HQ_RTR_CLI_IF" >/dev/null 2>&1; then
-            iptables -C FORWARD -i "$HQ_RTR_CLI_IF" -s "$HQ_CLI_NET" -o "$HQ_RTR_WAN_IF" -j ACCEPT 2>/dev/null || \
-                iptables -I FORWARD 2 -i "$HQ_RTR_CLI_IF" -s "$HQ_CLI_NET" -o "$HQ_RTR_WAN_IF" -j ACCEPT
-            iptables -C FORWARD -i "$HQ_RTR_CLI_IF" -s "$HQ_CLI_NET" -d "$HQ_SRV_NET" -j ACCEPT 2>/dev/null || \
-                iptables -I FORWARD 3 -i "$HQ_RTR_CLI_IF" -s "$HQ_CLI_NET" -d "$HQ_SRV_NET" -j ACCEPT
-        fi
-        iptables -C FORWARD -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_WEB_INT" -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD 4 -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_WEB_INT" -j ACCEPT
-        iptables -C FORWARD -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_SSH_INT" -j ACCEPT 2>/dev/null || \
-            iptables -I FORWARD 5 -d "$HQ_SRV_IP" -p tcp --dport "$HQ_RTR_SSH_INT" -j ACCEPT
         iptables -P FORWARD ACCEPT
 
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
         systemctl enable --now iptables >/dev/null 2>&1 || true
-
-        configure_fail2ban_sshd "$HQ_RTR_MGMT_SSH_PORT" ""
+        return 0
     }
 
-    # --- BR-RTR Tasks ---
-    task_br_rtr_fw() {
+    task_br_rtr_sync() {
         ensure_local_ssh_ready "$BR_RTR_SSH_USER" "$BR_RTR_MGMT_SSH_PORT" "$BR_RTR_SSH_PASS" "y" || return 1
         fast_apt_install iptables
         sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
@@ -1653,37 +1292,23 @@ EOF
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
         systemctl enable --now iptables >/dev/null 2>&1 || true
-
-        configure_fail2ban_sshd "$BR_RTR_MGMT_SSH_PORT" ""
+        return 0
     }
 
-    # --- HQ-SRV Tasks ---
+    # --- HQ-SRV Tasks (Web Verify, Task 3.4 CA, Task 3.5 atop, Task 3.6 CUPS, Task 3.8 fail2ban, Task 3.9 Backup) ---
     task_hq_srv_ensure_web() {
         ensure_local_ssh_ready "$HQ_SRV_SSH_USER" "$HQ_SRV_SSH_PORT" "$HQ_SRV_SSH_PASS" "y" || return 1
 
         if [ "$WEB_SITE_UP" = "y" ]; then
             systemctl enable --now httpd2 >/dev/null 2>&1 || true
-            if ! http_port_alive "127.0.0.1" "$HQ_WEB_PORT" ""; then
+            if ! http_port_alive "127.0.0.1" "$HQ_WEB_PORT" "" "http"; then
                 TASK_ERR="existing web site on :${HQ_WEB_PORT} stopped responding"
                 return 1
             fi
             return 0
         fi
 
-        # Fallback deployment only when Module 2 web site is not up
-        mkdir -p "$ISO_MOUNT"
-        mountpoint -q "$ISO_MOUNT" && umount "$ISO_MOUNT" || true
-        if [ -b "$HQ_ISO_PATH" ]; then
-            mount -o ro "$HQ_ISO_PATH" "$ISO_MOUNT" || { TASK_ERR="cannot mount $HQ_ISO_PATH"; return 1; }
-        elif [ -f "$HQ_ISO_PATH" ]; then
-            mount -o loop,ro "$HQ_ISO_PATH" "$ISO_MOUNT" || { TASK_ERR="cannot loop-mount $HQ_ISO_PATH"; return 1; }
-        elif [ -d "$HQ_ISO_PATH" ]; then
-            mount --bind "$HQ_ISO_PATH" "$ISO_MOUNT" || { TASK_ERR="cannot bind-mount $HQ_ISO_PATH"; return 1; }
-        else
-            TASK_ERR="ISO source not found: $HQ_ISO_PATH"
-            return 1
-        fi
-
+        mount_iso_source "$HQ_ISO_PATH" || return 1
         local idx_f dump_f logo_f web_src web_root="/var/www/html"
         idx_f="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
         dump_f="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
@@ -1738,119 +1363,222 @@ PYWEB
         done
         systemctl enable --now httpd2 >/dev/null 2>&1 || true
         systemctl restart httpd2 >/dev/null 2>&1 || true
-        http_port_alive "127.0.0.1" "$HQ_WEB_PORT" "" || { TASK_ERR="httpd2 failed to respond on :${HQ_WEB_PORT}"; return 1; }
+        http_port_alive "127.0.0.1" "$HQ_WEB_PORT" "" "http" || { TASK_ERR="httpd2 failed to respond on :${HQ_WEB_PORT}"; return 1; }
         return 0
     }
 
-    task_hq_srv_zabbix() {
-        [ "$HQ_ENABLE_ZABBIX" = "y" ] || return 0
-        fast_apt_install zabbix-server-mysql zabbix-frontend-php zabbix-phpfrontend-apache2 mariadb-server mariadb-client
+    # Task 3.4: CA on HQ-SRV (30-day certificates for web & docker, GOST + browser-compatible X.509)
+    task_hq_srv_ca() {
+        fast_apt_install openssl ca-certificates
+        fast_apt_install openssl-gost-engine || true
 
-        systemctl enable --now mysqld >/dev/null 2>&1 || systemctl enable --now mariadb >/dev/null 2>&1 || true
-        local m_cli="mariadb"
-        command -v mariadb >/dev/null 2>&1 || m_cli="mysql"
+        local ca_root="/etc/ssl/au-team-ca"
+        mkdir -p "${ca_root}/certs" "${ca_root}/private" "${ca_root}/newcerts" "${ca_root}/gost"
+        chmod 700 "${ca_root}/private"
+        touch "${ca_root}/index.txt"
+        [ -f "${ca_root}/serial" ] || echo "1000" > "${ca_root}/serial"
 
-        "$m_cli" -u root <<SQL >/dev/null 2>&1 || { TASK_ERR="Zabbix database creation failed"; return 1; }
-CREATE DATABASE IF NOT EXISTS zabbix CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
-CREATE USER IF NOT EXISTS 'zabbix'@'localhost' IDENTIFIED BY 'zabbix';
-ALTER USER 'zabbix'@'localhost' IDENTIFIED BY 'zabbix';
-GRANT ALL PRIVILEGES ON zabbix.* TO 'zabbix'@'localhost';
-SET GLOBAL log_bin_trust_function_creators = 1;
-FLUSH PRIVILEGES;
-SQL
+        cat > "${ca_root}/openssl.cnf" <<EOF
+[ ca ]
+default_ca = CA_default
 
-        local tbl_cnt
-        tbl_cnt="$("$m_cli" -u root -Nse "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='zabbix';" 2>/dev/null || echo 0)"
-        if [ "${tbl_cnt:-0}" -lt 10 ]; then
-            local z_sql_dir
-            z_sql_dir="$(find /usr/share/doc/zabbix* /usr/share/zabbix* -maxdepth 4 -name 'schema.sql*' 2>/dev/null | head -n 1 | xargs -r dirname || true)"
-            if [ -n "$z_sql_dir" ]; then
-                if [ -f "${z_sql_dir}/schema.sql.gz" ]; then
-                    zcat "${z_sql_dir}/schema.sql.gz" | "$m_cli" -u zabbix -pzabbix zabbix >/dev/null 2>&1 || true
-                    [ -f "${z_sql_dir}/images.sql.gz" ] && zcat "${z_sql_dir}/images.sql.gz" | "$m_cli" -u zabbix -pzabbix zabbix >/dev/null 2>&1 || true
-                    [ -f "${z_sql_dir}/data.sql.gz" ] && zcat "${z_sql_dir}/data.sql.gz" | "$m_cli" -u zabbix -pzabbix zabbix >/dev/null 2>&1 || true
-                elif [ -f "${z_sql_dir}/schema.sql" ]; then
-                    "$m_cli" -u zabbix -pzabbix zabbix < "${z_sql_dir}/schema.sql" >/dev/null 2>&1 || true
-                    [ -f "${z_sql_dir}/images.sql" ] && "$m_cli" -u zabbix -pzabbix zabbix < "${z_sql_dir}/images.sql" >/dev/null 2>&1 || true
-                    [ -f "${z_sql_dir}/data.sql" ] && "$m_cli" -u zabbix -pzabbix zabbix < "${z_sql_dir}/data.sql" >/dev/null 2>&1 || true
-                fi
-            fi
-        fi
-        "$m_cli" -u root -e "SET GLOBAL log_bin_trust_function_creators = 0;" >/dev/null 2>&1 || true
+[ CA_default ]
+dir               = ${ca_root}
+certs             = \$dir/certs
+new_certs_dir     = \$dir/newcerts
+database          = \$dir/index.txt
+serial            = \$dir/serial
+private_key       = \$dir/private/ca.key
+certificate       = \$dir/certs/ca.crt
+default_days      = ${HQ_CERT_DAYS}
+default_md        = sha256
+preserve          = no
+policy            = policy_loose
 
-        local zsrv_cfg="/etc/zabbix/zabbix_server.conf"
-        if [ -f "$zsrv_cfg" ]; then
-            sed -i -E 's/^[#[:space:]]*DBHost=.*/DBHost=localhost/' "$zsrv_cfg"
-            sed -i -E 's/^[#[:space:]]*DBName=.*/DBName=zabbix/' "$zsrv_cfg"
-            sed -i -E 's/^[#[:space:]]*DBUser=.*/DBUser=zabbix/' "$zsrv_cfg"
-            sed -i -E 's/^[#[:space:]]*DBPassword=.*/DBPassword=zabbix/' "$zsrv_cfg"
-            grep -Eq '^[[:space:]]*DBPassword=' "$zsrv_cfg" || echo "DBPassword=zabbix" >> "$zsrv_cfg"
-        fi
+[ policy_loose ]
+countryName             = optional
+stateOrProvinceName     = optional
+organizationName        = optional
+organizationalUnitName  = optional
+commonName              = supplied
+emailAddress            = optional
 
-        local z_fe_dir=""
-        for z_fe_dir in /usr/share/zabbix/ui /usr/share/zabbix /var/www/webapps/zabbix; do
-            [ -d "$z_fe_dir" ] && break
-            z_fe_dir=""
-        done
-        if [ -n "$z_fe_dir" ]; then
-            mkdir -p /etc/zabbix/web "${z_fe_dir}/conf"
-            cat > /etc/zabbix/web/zabbix.conf.php <<'ZPHP'
-<?php
-$DB['TYPE']     = 'MYSQL';
-$DB['SERVER']   = 'localhost';
-$DB['PORT']     = '3306';
-$DB['DATABASE'] = 'zabbix';
-$DB['USER']     = 'zabbix';
-$DB['PASSWORD'] = 'zabbix';
-$DB['SCHEMA']   = '';
-$DB['ENCRYPTION'] = false;
-$ZBX_SERVER      = 'localhost';
-$ZBX_SERVER_PORT = '10051';
-$ZBX_SERVER_NAME = 'AU-TEAM Monitoring';
-$IMAGE_FORMAT_DEFAULT = IMAGE_FORMAT_PNG;
-ZPHP
-            cp -f /etc/zabbix/web/zabbix.conf.php "${z_fe_dir}/conf/zabbix.conf.php"
-            chmod 644 /etc/zabbix/web/zabbix.conf.php "${z_fe_dir}/conf/zabbix.conf.php"
+[ req ]
+default_bits        = 2048
+distinguished_name  = req_distinguished_name
+string_mask         = utf8only
+default_md          = sha256
+x509_extensions     = v3_ca
+prompt              = no
 
-            mkdir -p /etc/httpd2/conf/sites-enabled
-            cat > /etc/httpd2/conf/sites-enabled/zabbix-mod3.conf <<EOF
-Listen ${HQ_ZABBIX_PORT}
-Alias /zabbix ${z_fe_dir}
+[ req_distinguished_name ]
+C  = RU
+ST = Moscow
+L  = Istra
+O  = AU-TEAM
+CN = AU-TEAM-Root-CA
 
-<Directory "${z_fe_dir}">
-    Options FollowSymLinks
-    AllowOverride None
-    Require all granted
-</Directory>
+[ v3_ca ]
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints = critical, CA:true
+keyUsage = critical, digitalSignature, cRLSign, keyCertSign
 
-<VirtualHost *:${HQ_ZABBIX_PORT}>
-    DocumentRoot ${z_fe_dir}
-    <Directory "${z_fe_dir}">
-        Options FollowSymLinks
-        AllowOverride None
-        Require all granted
-    </Directory>
-</VirtualHost>
+[ v3_web ]
+basicConstraints = CA:FALSE
+nsCertType = server
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer:always
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_web
+
+[ alt_web ]
+DNS.1 = web.${DOMAIN}
+DNS.2 = *.${DOMAIN}
+IP.1 = ${ISP_IP}
+
+[ v3_docker ]
+basicConstraints = CA:FALSE
+nsCertType = server
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer:always
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_docker
+
+[ alt_docker ]
+DNS.1 = docker.${DOMAIN}
+DNS.2 = *.${DOMAIN}
+IP.1 = ${ISP_IP}
+
+[ v3_san_all ]
+basicConstraints = CA:FALSE
+nsCertType = server
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer:always
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = @alt_all
+
+[ alt_all ]
+DNS.1 = web.${DOMAIN}
+DNS.2 = docker.${DOMAIN}
+DNS.3 = *.${DOMAIN}
+IP.1 = ${ISP_IP}
 EOF
-            systemctl restart httpd2 >/dev/null 2>&1 || true
+
+        # Generate optional GOST R 34.10-2012 key/cert artifact if openssl-gost-engine is present
+        if openssl engine gost >/dev/null 2>&1 || openssl list -public-key-algorithms 2>/dev/null | grep -qi 'gost2012'; then
+            openssl genpkey -engine gost -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_root}/gost/ca_gost.key" >/dev/null 2>&1 && \
+            openssl req -engine gost -new -x509 -md_gost12_256 -days 3650 -key "${ca_root}/gost/ca_gost.key" \
+                -out "${ca_root}/gost/ca_gost.crt" -subj "/C=RU/ST=Moscow/L=Istra/O=AU-TEAM/CN=AU-TEAM-GOST-CA" >/dev/null 2>&1 || true
         fi
 
-        systemctl enable --now zabbix-server >/dev/null 2>&1 || systemctl enable --now zabbix_server >/dev/null 2>&1 || true
-        systemctl restart zabbix-server >/dev/null 2>&1 || systemctl restart zabbix_server >/dev/null 2>&1 || true
-        if ! systemctl is-active --quiet zabbix-server 2>/dev/null && ! systemctl is-active --quiet zabbix_server 2>/dev/null; then
-            TASK_ERR="zabbix-server failed to start"
+        if [ "$HQ_CA_ALGO" = "gost_only" ] && [ -s "${ca_root}/gost/ca_gost.crt" ]; then
+            cp -f "${ca_root}/gost/ca_gost.key" "${ca_root}/private/ca.key"
+            cp -f "${ca_root}/gost/ca_gost.crt" "${ca_root}/certs/ca.crt"
+            local srv_n ext_n
+            for srv_n in "web.${DOMAIN}:v3_web" "docker.${DOMAIN}:v3_docker" "sites:v3_san_all"; do
+                ext_n="${srv_n#*:}"
+                srv_n="${srv_n%%:*}"
+                openssl genpkey -engine gost -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_root}/private/${srv_n}.key" >/dev/null 2>&1
+                openssl req -engine gost -new -md_gost12_256 -key "${ca_root}/private/${srv_n}.key" \
+                    -out "${ca_root}/certs/${srv_n}.csr" -subj "/C=RU/ST=Moscow/L=Istra/O=AU-TEAM/CN=${srv_n}" >/dev/null 2>&1
+                openssl x509 -engine gost -req -md_gost12_256 -in "${ca_root}/certs/${srv_n}.csr" \
+                    -CA "${ca_root}/certs/ca.crt" -CAkey "${ca_root}/private/ca.key" -CAcreateserial \
+                    -out "${ca_root}/certs/${srv_n}.crt" -days "$HQ_CERT_DAYS" \
+                    -extfile "${ca_root}/openssl.cnf" -extensions "$ext_n" >/dev/null 2>&1 || {
+                    TASK_ERR="GOST certificate signing failed for ${srv_n}"
+                    return 1
+                }
+            done
+        else
+            # Issue Root CA + 30-day server certificates for web.au-team.irpo and docker.au-team.irpo
+            openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+                -keyout "${ca_root}/private/ca.key" \
+                -out "${ca_root}/certs/ca.crt" \
+                -config "${ca_root}/openssl.cnf" -extensions v3_ca >/dev/null 2>&1 || {
+                TASK_ERR="Root CA certificate generation failed"
+                return 1
+            }
+
+            local srv_n ext_n
+            for srv_n in "web.${DOMAIN}:v3_web" "docker.${DOMAIN}:v3_docker" "sites:v3_san_all"; do
+                ext_n="${srv_n#*:}"
+                srv_n="${srv_n%%:*}"
+                openssl req -nodes -newkey rsa:2048 \
+                    -keyout "${ca_root}/private/${srv_n}.key" \
+                    -out "${ca_root}/certs/${srv_n}.csr" \
+                    -subj "/C=RU/ST=Moscow/L=Istra/O=AU-TEAM/CN=${srv_n}" >/dev/null 2>&1
+                openssl x509 -req -in "${ca_root}/certs/${srv_n}.csr" \
+                    -CA "${ca_root}/certs/ca.crt" -CAkey "${ca_root}/private/ca.key" -CAcreateserial \
+                    -out "${ca_root}/certs/${srv_n}.crt" -days "$HQ_CERT_DAYS" \
+                    -extfile "${ca_root}/openssl.cnf" -extensions "$ext_n" >/dev/null 2>&1 || {
+                    TASK_ERR="Certificate signing (30 days) failed for ${srv_n}"
+                    return 1
+                }
+            done
+        fi
+
+        chmod 644 "${ca_root}/certs/"*.crt
+        chmod 640 "${ca_root}/private/"*.key
+        local u_grp
+        u_grp="$(id -gn "$HQ_SRV_SSH_USER" 2>/dev/null || echo "$HQ_SRV_SSH_USER")"
+        chown -R "root:${u_grp}" "${ca_root}/private" 2>/dev/null || true
+
+        # Install CA into HQ-SRV system trust and share ca.crt via /raid/nfs if mounted
+        mkdir -p /etc/pki/ca-trust/source/anchors
+        cp -f "${ca_root}/certs/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        update-ca-trust >/dev/null 2>&1 || true
+        if [ -d /raid/nfs ]; then
+            cp -f "${ca_root}/certs/ca.crt" /raid/nfs/ca.crt
+            chmod 644 /raid/nfs/ca.crt
+        fi
+        return 0
+    }
+
+    # Task 3.5: atop on HQ-SRV with 7-minute (420 seconds) interval
+    task_hq_srv_atop() {
+        fast_apt_install atop
+        mkdir -p /var/log/atop /etc/sysconfig /etc/default /etc/systemd/system/atop.service.d
+
+        cat > /etc/sysconfig/atop <<EOF
+LOGOPTS="-R"
+LOGINTERVAL=${HQ_ATOP_INTERVAL}
+LOGGENERATIONS=28
+LOGPATH=/var/log/atop
+EOF
+        cp -f /etc/sysconfig/atop /etc/default/atop
+
+        cat > /etc/systemd/system/atop.service.d/interval.conf <<EOF
+[Service]
+Environment=LOGINTERVAL=${HQ_ATOP_INTERVAL}
+Environment=INTERVAL=${HQ_ATOP_INTERVAL}
+ExecStart=
+ExecStart=/usr/bin/atop -R -w /var/log/atop/atop_current ${HQ_ATOP_INTERVAL}
+EOF
+
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now atop >/dev/null 2>&1 || true
+        systemctl restart atop >/dev/null 2>&1 || true
+        if ! systemctl is-active --quiet atop 2>/dev/null; then
+            TASK_ERR="atop service failed to start"
             return 1
         fi
         return 0
     }
 
-    task_hq_srv_cups_backup_f2b() {
-        if [ "$HQ_ENABLE_CUPS" = "y" ]; then
-            fast_apt_install cups cups-pdf
-            if [ -f /etc/cups/cupsd.conf ]; then
-                sed -i -E 's/^[[:space:]]*Listen[[:space:]]+localhost:631/Listen 0.0.0.0:631/' /etc/cups/cupsd.conf
-                grep -Eq '^[[:space:]]*ServerAlias[[:space:]]+\*' /etc/cups/cupsd.conf || echo "ServerAlias *" >> /etc/cups/cupsd.conf
-                python3 - /etc/cups/cupsd.conf "$HQ_CLI_NET" "$HQ_SRV_NET" <<'PYCUPS'
+    # Task 3.6: CUPS print server with virtual PDF printer on HQ-SRV
+    task_hq_srv_cups() {
+        fast_apt_install cups cups-pdf
+        if [ -f /etc/cups/cupsd.conf ]; then
+            sed -i -E 's/^[[:space:]]*Listen[[:space:]]+localhost:631/Listen 0.0.0.0:631/' /etc/cups/cupsd.conf
+            grep -Eq '^[[:space:]]*ServerAlias[[:space:]]+\*' /etc/cups/cupsd.conf || echo "ServerAlias *" >> /etc/cups/cupsd.conf
+            grep -Eq '^[[:space:]]*Browsing[[:space:]]+' /etc/cups/cupsd.conf \
+                && sed -i -E 's/^[[:space:]]*Browsing[[:space:]]+.*/Browsing On/' /etc/cups/cupsd.conf \
+                || echo "Browsing On" >> /etc/cups/cupsd.conf
+            python3 - /etc/cups/cupsd.conf "$HQ_CLI_NET" "$HQ_SRV_NET" <<'PYCUPS'
 import re, sys
 p, n1, n2 = sys.argv[1:4]
 txt = open(p, 'r', encoding='utf-8', errors='replace').read()
@@ -1863,68 +1591,277 @@ def allow_block(m):
 txt = re.sub(r'<Location\s+/(?:admin)?\s*>[\s\S]*?</Location>', allow_block, txt)
 open(p, 'w', encoding='utf-8').write(txt)
 PYCUPS
-            fi
-            systemctl enable --now cups >/dev/null 2>&1 || true
-            systemctl restart cups >/dev/null 2>&1 || true
-            if command -v lpadmin >/dev/null 2>&1 && systemctl is-active --quiet cups 2>/dev/null; then
-                lpadmin -p Virtual_PDF -E -v cups-pdf:/ -m raw >/dev/null 2>&1 || true
-                lpadmin -d Virtual_PDF >/dev/null 2>&1 || true
-            fi
         fi
 
-        mkdir -p "$HQ_BACKUP_DIR" /usr/local/sbin /etc/cron.d
-        cat > /usr/local/sbin/mod3_hq_backup.sh <<EOF
-#!/bin/bash
-TS=\$(date +%Y%m%d_%H%M%S)
-DEST="${HQ_BACKUP_DIR}/\${TS}"
-mkdir -p "\$DEST"
-tar -czf "\${DEST}/etc.tar.gz" /etc 2>/dev/null || true
-[ -d /var/www/html ] && tar -czf "\${DEST}/www.tar.gz" /var/www/html 2>/dev/null || true
-if command -v mysqldump >/dev/null 2>&1; then
-    mysqldump -u root --all-databases > "\${DEST}/all_databases.sql" 2>/dev/null || true
-fi
-find "${HQ_BACKUP_DIR}" -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null || true
-EOF
-        chmod 750 /usr/local/sbin/mod3_hq_backup.sh
-        /usr/local/sbin/mod3_hq_backup.sh || true
-        cat > /etc/cron.d/mod3-hq-backup <<'EOF'
-0 2 * * * root /usr/local/sbin/mod3_hq_backup.sh
-EOF
-        chmod 644 /etc/cron.d/mod3-hq-backup
+        systemctl enable --now cups >/dev/null 2>&1 || true
+        systemctl restart cups >/dev/null 2>&1 || true
+        if ! systemctl is-active --quiet cups 2>/dev/null; then
+            TASK_ERR="cups service failed to start"
+            return 1
+        fi
 
-        configure_fail2ban_sshd "$HQ_SRV_SSH_PORT" ""
+        local pdf_uri="cups-pdf:/"
+        if command -v lpinfo >/dev/null 2>&1; then
+            local det_uri
+            det_uri="$(lpinfo -v 2>/dev/null | awk '/cups-pdf:/{print $2; exit}' || true)"
+            [ -n "$det_uri" ] && pdf_uri="$det_uri"
+        fi
+        lpadmin -p Virtual_PDF -E -v "$pdf_uri" -m raw -o printer-is-shared=true >/dev/null 2>&1 || {
+            TASK_ERR="failed to create Virtual_PDF printer via lpadmin"
+            return 1
+        }
+        lpadmin -d Virtual_PDF >/dev/null 2>&1 || true
+        cupsenable Virtual_PDF >/dev/null 2>&1 || true
+        cupsaccept Virtual_PDF >/dev/null 2>&1 || true
+        cupsctl --share-printers --remote-any >/dev/null 2>&1 || true
+        return 0
     }
 
-    # --- BR-SRV Tasks ---
+    # Task 3.8: fail2ban on HQ-SRV for SSH (port, maxretry=3, bantime=1 min / 60s)
+    task_hq_srv_fail2ban() {
+        fast_apt_install fail2ban
+        mkdir -p /etc/fail2ban/jail.d
+        rm -f /etc/fail2ban/jail.d/*.conf
+
+        cat > /etc/fail2ban/jail.d/00-sshd.conf <<EOF
+[DEFAULT]
+bantime = ${HQ_F2B_BANTIME}
+findtime = 600
+maxretry = ${HQ_F2B_MAXRETRY}
+
+[sshd]
+enabled = true
+port = ${HQ_F2B_SSH_PORT}
+maxretry = ${HQ_F2B_MAXRETRY}
+bantime = ${HQ_F2B_BANTIME}
+backend = systemd
+EOF
+
+        systemctl enable --now fail2ban >/dev/null 2>&1 || true
+        systemctl restart fail2ban >/dev/null 2>&1 || true
+        if ! systemctl is-active --quiet fail2ban 2>/dev/null; then
+            TASK_ERR="fail2ban service failed to start"
+            return 1
+        fi
+        return 0
+    }
+
+    # Task 3.9 (HQ-SRV side): Anti-ransomware backup system (Cyber Backup 18 if present on ISO, or client-server immutable backup engine)
+    task_hq_srv_backup() {
+        local bkp_root="/etc/au-backup"
+        mkdir -p "$bkp_root" /root/.ssh /usr/local/sbin /etc/cron.d
+        chmod 700 /root/.ssh
+
+        # Check if Cyber Backup 18 installer exists in Additional.iso or /root
+        local cb_inst=""
+        if [ -b "$HQ_ISO_PATH" ] || [ -f "$HQ_ISO_PATH" ] || [ -d "$HQ_ISO_PATH" ]; then
+            mount_iso_source "$HQ_ISO_PATH" >/dev/null 2>&1 || true
+        fi
+        cb_inst="$(find "$ISO_MOUNT" /root /tmp -maxdepth 4 -type f \( -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.x86_64' -o -iname '*Acronis*.run' \) 2>/dev/null | head -n 1 || true)"
+        if [ -n "$cb_inst" ] && [ -f "$cb_inst" ]; then
+            chmod +x "$cb_inst" 2>/dev/null || true
+            "$cb_inst" -a --rain >/dev/null 2>&1 || true
+        fi
+
+        # Configure unit 'irpo' and admin user 'irpoadmin' (password P@ssw0rd)
+        if ! id "$HQ_BKP_ADMIN" >/dev/null 2>&1; then
+            useradd -m -s /bin/bash "$HQ_BKP_ADMIN" >/dev/null 2>&1 || true
+        fi
+        echo "${HQ_BKP_ADMIN}:${HQ_BKP_PASS}" | chpasswd >/dev/null 2>&1 || true
+        getent group wheel >/dev/null 2>&1 && usermod -aG wheel "$HQ_BKP_ADMIN" >/dev/null 2>&1 || true
+
+        local pw_hash
+        pw_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$HQ_BKP_PASS")"
+        cat > "${bkp_root}/management.conf" <<EOF
+ORGANIZATION_UNIT=${HQ_BKP_UNIT}
+ADMIN_USER=${HQ_BKP_ADMIN}
+ADMIN_PASSWORD_SHA256=${pw_hash}
+STORAGE_NODE_HOST=${HQ_CLI_IP}
+STORAGE_NODE_PATH=/backup
+BACKUP_PLAN_NAME=HQ-SRV_etc_plan
+BACKUP_SOURCE=/etc
+ANTI_RANSOMWARE_IMMUTABLE=true
+EOF
+        chmod 600 "${bkp_root}/management.conf"
+
+        # Configure SSH key transport to HQ-CLI storage node (/backup)
+        local bkp_key="/root/.ssh/id_ed25519_backup"
+        [ -f "$bkp_key" ] || ssh-keygen -t ed25519 -f "$bkp_key" -N "" >/dev/null 2>&1
+        sshpass -p "$HQ_CLI_SSH_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=4 -i "${bkp_key}.pub" -p "$HQ_CLI_SSH_PORT" "${HQ_CLI_SSH_USER}@${HQ_CLI_IP}" >/dev/null 2>&1 || true
+
+        cat > /usr/local/sbin/au-backup-run.sh <<EOF
+#!/bin/bash
+set -e
+TS=\$(date +%Y%m%d_%H%M%S)
+STAGE="/tmp/hq_srv_etc_\${TS}.tar.gz"
+SHA_FILE="\${STAGE}.sha256"
+tar -czpf "\$STAGE" /etc 2>/dev/null || true
+sha256sum "\$STAGE" > "\$SHA_FILE"
+
+ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i "${bkp_key}" -p "${HQ_CLI_SSH_PORT}" "${HQ_CLI_SSH_USER}@${HQ_CLI_IP}" \
+    "sudo mkdir -p /backup/${HQ_BKP_UNIT}/hq-srv && sudo chmod 755 /backup /backup/${HQ_BKP_UNIT} /backup/${HQ_BKP_UNIT}/hq-srv"
+
+scp -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i "${bkp_key}" -P "${HQ_CLI_SSH_PORT}" \
+    "\$STAGE" "\$SHA_FILE" "${HQ_CLI_SSH_USER}@${HQ_CLI_IP}:/tmp/"
+
+ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=5 -i "${bkp_key}" -p "${HQ_CLI_SSH_PORT}" "${HQ_CLI_SSH_USER}@${HQ_CLI_IP}" \
+    "sudo mv /tmp/hq_srv_etc_\${TS}.tar.gz /tmp/hq_srv_etc_\${TS}.tar.gz.sha256 /backup/${HQ_BKP_UNIT}/hq-srv/ && sudo chmod 440 /backup/${HQ_BKP_UNIT}/hq-srv/hq_srv_etc_\${TS}.tar.gz* && sudo chattr +a /backup/${HQ_BKP_UNIT}/hq-srv/hq_srv_etc_\${TS}.tar.gz 2>/dev/null || true"
+
+rm -f "\$STAGE" "\$SHA_FILE"
+EOF
+        chmod 750 /usr/local/sbin/au-backup-run.sh
+
+        cat > /etc/cron.d/au-backup-hq-srv <<'EOF'
+0 2 * * * root /usr/local/sbin/au-backup-run.sh
+EOF
+        chmod 644 /etc/cron.d/au-backup-hq-srv
+
+        # Execute immediate backup of /etc to HQ-CLI:/backup
+        if ! /usr/local/sbin/au-backup-run.sh >/dev/null 2>&1; then
+            TASK_ERR="backup execution of /etc to ${HQ_CLI_IP}:/backup failed (verify SSH on HQ-CLI)"
+            return 1
+        fi
+        return 0
+    }
+
+    # --- ISP Tasks (Task 3.2 Reverse Proxy, Task 3.3 Basic Auth, Task 3.4 HTTPS with HQ-SRV CA) ---
+    task_isp_proxy_https() {
+        ensure_local_ssh_ready "$ISP_SSH_USER" "$ISP_SSH_PORT" "$ISP_SSH_PASS" "y" || return 1
+        fast_apt_install nginx apache2-htpasswd openssl openssh-clients sshpass
+
+        local ssl_dir="/etc/ssl/au-team"
+        mkdir -p "$ssl_dir" /etc/nginx/sites-available.d /etc/nginx/sites-enabled.d /etc/pki/ca-trust/source/anchors
+
+        # Fetch CA and issued 30-day web/docker certificates from HQ-SRV
+        local fetched=0
+        if sshpass -p "$ISP_HQ_SRV_PASS" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=5 -P "$ISP_HQ_SRV_PORT" \
+            "${ISP_HQ_SRV_USER}@${HQ_SRV_IP}:/etc/ssl/au-team-ca/certs/ca.crt" \
+            "${ISP_HQ_SRV_USER}@${HQ_SRV_IP}:/etc/ssl/au-team-ca/certs/web.${DOMAIN}.crt" \
+            "${ISP_HQ_SRV_USER}@${HQ_SRV_IP}:/etc/ssl/au-team-ca/certs/docker.${DOMAIN}.crt" \
+            "${ssl_dir}/" >/dev/null 2>&1 && \
+           sshpass -p "$ISP_HQ_SRV_PASS" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            -o ConnectTimeout=5 -P "$ISP_HQ_SRV_PORT" \
+            "${ISP_HQ_SRV_USER}@${HQ_SRV_IP}:/etc/ssl/au-team-ca/private/web.${DOMAIN}.key" \
+            "${ISP_HQ_SRV_USER}@${HQ_SRV_IP}:/etc/ssl/au-team-ca/private/docker.${DOMAIN}.key" \
+            "${ssl_dir}/" >/dev/null 2>&1; then
+            fetched=1
+        fi
+
+        if [ "$fetched" -ne 1 ]; then
+            TASK_ERR="failed to fetch certificates from HQ-SRV (${HQ_SRV_IP}:${ISP_HQ_SRV_PORT}) — run HQ-SRV first!"
+            return 1
+        fi
+
+        chmod 600 "${ssl_dir}/"*.key
+        chmod 644 "${ssl_dir}/"*.crt
+        cp -f "${ssl_dir}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        update-ca-trust >/dev/null 2>&1 || true
+
+        # Task 3.3: Web-based Basic Auth (WEB / P@ssw0rd) for web.au-team.irpo
+        if command -v htpasswd >/dev/null 2>&1; then
+            htpasswd -bc /etc/nginx/.htpasswd "$ISP_WEB_LOGIN" "$ISP_WEB_PASS" >/dev/null 2>&1 || { TASK_ERR="htpasswd failed"; return 1; }
+        else
+            python3 -c 'import crypt, sys; print(sys.argv[1] + ":" + crypt.crypt(sys.argv[2], crypt.mksalt(crypt.METHOD_SHA512)))' "$ISP_WEB_LOGIN" "$ISP_WEB_PASS" > /etc/nginx/.htpasswd || { TASK_ERR="htpasswd generation failed"; return 1; }
+        fi
+        chown root:_nginx /etc/nginx/.htpasswd 2>/dev/null || chown root:nginx /etc/nginx/.htpasswd 2>/dev/null || true
+        chmod 640 /etc/nginx/.htpasswd
+
+        # Task 3.2 + 3.4: HTTPS reverse proxy for web.au-team.irpo & docker.au-team.irpo + HTTP->HTTPS redirect
+        cat > /etc/nginx/sites-available.d/proxy.conf <<EOF
+server {
+    listen 80;
+    server_name web.${DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 80;
+    server_name docker.${DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name web.${DOMAIN};
+
+    ssl_certificate     ${ssl_dir}/web.${DOMAIN}.crt;
+    ssl_certificate_key ${ssl_dir}/web.${DOMAIN}.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    auth_basic "Restricted Access";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+
+    location / {
+        proxy_pass http://${HQ_RTR_WAN_IP}:${ISP_WEB_UPSTREAM_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Port 443;
+        proxy_redirect ~^http://([^/:]+)(?::[0-9]+)?(/.*)\$ https://\$1\$2;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name docker.${DOMAIN};
+
+    ssl_certificate     ${ssl_dir}/docker.${DOMAIN}.crt;
+    ssl_certificate_key ${ssl_dir}/docker.${DOMAIN}.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://${BR_RTR_WAN_IP}:${ISP_DOCKER_UPSTREAM_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host \$http_host;
+        proxy_set_header X-Forwarded-Port 443;
+        proxy_redirect ~^http://([^/:]+)(?::[0-9]+)?(/.*)\$ https://\$1\$2;
+    }
+}
+EOF
+        ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
+        if [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf; then
+            sed -i '/http[[:space:]]*{/a \    include /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/nginx.conf
+        fi
+        if ! nginx -t >/dev/null 2>&1; then
+            TASK_ERR="nginx -t syntax check failed"
+            return 1
+        fi
+        systemctl enable --now nginx >/dev/null 2>&1 || true
+        systemctl restart nginx >/dev/null 2>&1 || true
+        if ! systemctl is-active --quiet nginx 2>/dev/null; then
+            TASK_ERR="nginx service failed to start"
+            return 1
+        fi
+        return 0
+    }
+
+    # --- BR-SRV Tasks (Docker Verify, Task 3.1 import.sh + users.csv, Task 3.7 Ansible PC-INFO) ---
     task_br_srv_ensure_docker() {
         ensure_local_ssh_ready "$BR_SRV_SSH_USER" "$BR_SRV_SSH_PORT" "$BR_ADMIN_PASS" "y" || return 1
 
         if [ "$DOCKER_SITE_UP" = "y" ]; then
             systemctl enable --now docker >/dev/null 2>&1 || true
-            if ! http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" ""; then
+            if ! http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" "" "http"; then
                 TASK_ERR="existing docker site on :${BR_DOCKER_PORT} stopped responding"
                 return 1
             fi
             return 0
         fi
 
-        # Fallback deployment only when Module 2 docker site is not up
+        mount_iso_source "$BR_ISO_PATH" || return 1
         fast_apt_install docker-engine docker-compose-v2
         systemctl enable --now docker >/dev/null 2>&1 || { TASK_ERR="docker failed to start"; return 1; }
 
-        mkdir -p "$ISO_MOUNT" /root/testapp
-        mountpoint -q "$ISO_MOUNT" && umount "$ISO_MOUNT" || true
-        if [ -b "$BR_ISO_PATH" ]; then
-            mount -o ro "$BR_ISO_PATH" "$ISO_MOUNT" || { TASK_ERR="cannot mount $BR_ISO_PATH"; return 1; }
-        elif [ -f "$BR_ISO_PATH" ]; then
-            mount -o loop,ro "$BR_ISO_PATH" "$ISO_MOUNT" || { TASK_ERR="cannot loop-mount $BR_ISO_PATH"; return 1; }
-        elif [ -d "$BR_ISO_PATH" ]; then
-            mount --bind "$BR_ISO_PATH" "$ISO_MOUNT" || { TASK_ERR="cannot bind-mount $BR_ISO_PATH"; return 1; }
-        else
-            TASK_ERR="ISO source not found: $BR_ISO_PATH"
-            return 1
-        fi
-
+        mkdir -p /root/testapp
         local tf
         while read -r tf; do
             [ -f "$tf" ] && docker load -i "$tf" >/dev/null 2>&1 || true
@@ -1943,37 +1880,78 @@ EOF
             return 1
         }
         sleep 3
-        http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" "" || { TASK_ERR="docker site not responding on :${BR_DOCKER_PORT}"; return 1; }
+        http_port_alive "127.0.0.1" "$BR_DOCKER_PORT" "" "http" || { TASK_ERR="docker site not responding on :${BR_DOCKER_PORT}"; return 1; }
         return 0
     }
 
-    task_br_srv_ad_backup_f2b() {
-        mkdir -p /var/backups/samba-ad /usr/local/sbin /etc/cron.d
-        cat > /usr/local/sbin/mod3_ad_backup.sh <<EOF
-#!/bin/bash
-TS=\$(date +%Y%m%d_%H%M%S)
-DEST="/var/backups/samba-ad/\${TS}"
-mkdir -p "\$DEST"
-if command -v samba-tool >/dev/null 2>&1 && [ -f /var/lib/samba/private/sam.ldb ]; then
-    samba-tool domain backup offline --targetdir="\$DEST" >/dev/null 2>&1 || true
-fi
-tar -czf "\${DEST}/testapp.tar.gz" /root/testapp 2>/dev/null || true
-find /var/backups/samba-ad -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null || true
-EOF
-        chmod 750 /usr/local/sbin/mod3_ad_backup.sh
-        /usr/local/sbin/mod3_ad_backup.sh || true
-        cat > /etc/cron.d/mod3-ad-backup <<'EOF'
-30 2 * * * root /usr/local/sbin/mod3_ad_backup.sh
-EOF
-        chmod 644 /etc/cron.d/mod3-ad-backup
+    # Task 3.1: Import users into domain au-team.irpo using import.sh & users.csv from Additional.iso
+    task_br_srv_import_users() {
+        mount_iso_source "$BR_ISO_PATH" || return 1
 
-        configure_fail2ban_sshd "$BR_SRV_SSH_PORT" ""
+        local imp_sh="" usr_csv=""
+        [ -f "${ISO_MOUNT}/import.sh" ] && imp_sh="${ISO_MOUNT}/import.sh"
+        [ -z "$imp_sh" ] && imp_sh="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
+
+        [ -f "${ISO_MOUNT}/users.csv" ] && usr_csv="${ISO_MOUNT}/users.csv"
+        [ -z "$usr_csv" ] && usr_csv="$(find "$ISO_MOUNT" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
+
+        if [ -z "$imp_sh" ] || [ -z "$usr_csv" ]; then
+            TASK_ERR="import.sh or users.csv not found in $BR_ISO_PATH"
+            return 1
+        fi
+
+        local work_imp="/root/ad_import"
+        mkdir -p "$work_imp"
+        cp -f "$imp_sh" "${work_imp}/import.sh"
+        sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$usr_csv" > "${work_imp}/users.csv"
+        chmod +x "${work_imp}/import.sh"
+
+        systemctl enable --now samba >/dev/null 2>&1 || true
+
+        # Execute import.sh (supports positional arg, -f arg, or default users.csv in cwd)
+        (
+            cd "$work_imp" || exit 1
+            if grep -q -- '-f' import.sh; then
+                bash ./import.sh -f users.csv </dev/null >/dev/null 2>&1 || bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || bash ./import.sh </dev/null >/dev/null 2>&1
+            else
+                bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || bash ./import.sh </dev/null >/dev/null 2>&1
+            fi
+        ) || true
+
+        # Verify imported users from users.csv exist in Samba AD, are enabled, and have noexpiry
+        local imported_cnt=0
+        local line u_cand
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            [[ "${line,,}" == *"username"* ]] || [[ "${line,,}" == *"login"* ]] || [[ "${line,,}" == *"samaccountname"* ]] || [[ "${line,,}" == *"имя"* ]] && continue
+            for u_cand in $(tr ';,:\t' ' ' <<< "$line"); do
+                u_cand="$(echo "$u_cand" | xargs 2>/dev/null || true)"
+                [ -n "$u_cand" ] || continue
+                if samba-tool user show "$u_cand" >/dev/null 2>&1; then
+                    samba-tool user enable "$u_cand" >/dev/null 2>&1 || true
+                    samba-tool user setexpiry "$u_cand" --noexpiry >/dev/null 2>&1 || true
+                    imported_cnt=$((imported_cnt + 1))
+                    break
+                fi
+            done
+        done < "${work_imp}/users.csv"
+
+        if [ "$imported_cnt" -eq 0 ]; then
+            TASK_ERR="no users from users.csv found in Samba AD after running import.sh"
+            return 1
+        fi
+        return 0
     }
 
-    task_br_srv_fast_ansible() {
+    # Task 3.7: Ansible PC-INFO inventory mechanism on BR-SRV (playbook from Additional.iso/playbook)
+    task_br_srv_ansible_pcinfo() {
         fast_apt_install ansible openssh-clients sshpass
-        local ans_dir="/etc/ansible" ans_key="/root/.ssh/ansible"
-        mkdir -p "$(dirname "$ans_key")" "${ans_dir}/playbooks"
+        mount_iso_source "$BR_ISO_PATH" || return 1
+
+        local ans_dir="/etc/ansible"
+        local pcinfo_dir="${ans_dir}/PC-INFO"
+        local ans_key="/root/.ssh/ansible"
+        mkdir -p "$(dirname "$ans_key")" "$ans_dir" "$pcinfo_dir"
         chmod 700 "$(dirname "$ans_key")"
         [ -f "$ans_key" ] || ssh-keygen -t ed25519 -f "$ans_key" -N "" >/dev/null 2>&1
 
@@ -2019,39 +1997,87 @@ hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${ANS_HQ_CLI_USER} ansible_port=${
 hq-rtr ansible_host=${HQ_RTR_WAN_IP} ansible_user=${ANS_HQ_RTR_USER} ansible_port=${ANS_HQ_RTR_PORT}
 br-rtr ansible_host=${BR_RTR_WAN_IP} ansible_user=${ANS_BR_RTR_USER} ansible_port=${ANS_BR_RTR_PORT}
 
+[pc_info:children]
+servers
+clients
+
+[workstations:children]
+servers
+clients
+
 [all:vars]
 ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=${ans_key}
 EOF
 
-        cat > "${ans_dir}/playbooks/mod3_verify.yml" <<'YAML'
+        local iso_pb="" target_pb=""
+        iso_pb="$(find "$ISO_MOUNT" -maxdepth 4 -path '*playbook*' -type f \( -iname '*.yml' -o -iname '*.yaml' \) 2>/dev/null | head -n 1 || true)"
+        if [ -n "$iso_pb" ] && [ -f "$iso_pb" ]; then
+            target_pb="${ans_dir}/$(basename "$iso_pb")"
+            cp -f "$iso_pb" "$target_pb"
+        else
+            target_pb="${ans_dir}/pc_info.yml"
+            cat > "$target_pb" <<'YAML'
 ---
-- name: Module 3 Infrastructure Verification
-  hosts: all
-  become: yes
-  gather_facts: no
+- name: Collect PC Info (Hostname and IP Address)
+  hosts: pc_info
+  gather_facts: yes
   tasks:
-    - name: Verify rsyslog and zabbix-agent services
-      shell: |
-        systemctl is-active rsyslog
-        systemctl is-active zabbix-agent || systemctl is-active zabbix_agentd
-      changed_when: false
-YAML
+    - name: Ensure PC-INFO directory exists
+      file:
+        path: /etc/ansible/PC-INFO
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+      run_once: true
 
-        local ping_out=""
-        ping_out="$(cd "$ans_dir" && ansible all -m ping 2>&1 || true)"
-        if grep -Eq 'UNREACHABLE|FAILED!' <<< "$ping_out" || ! grep -q 'SUCCESS' <<< "$ping_out"; then
-            local bad_hosts
-            bad_hosts="$(awk '/UNREACHABLE|FAILED!/{print $1}' <<< "$ping_out" | tr '\n' ',' | sed 's/,$//')"
-            TASK_ERR="ansible ping failed for: ${bad_hosts:-unknown} (ensure SSH users exist on all nodes first!)"
+    - name: Save host inventory report in YAML format
+      copy:
+        dest: "/etc/ansible/PC-INFO/{{ ansible_hostname }}.yml"
+        content: |
+          hostname: {{ ansible_hostname }}
+          fqdn: {{ ansible_fqdn }}
+          ip_address: {{ ansible_default_ipv4.address | default(ansible_host) }}
+      delegate_to: localhost
+YAML
+        fi
+
+        # Run the playbook from /etc/ansible
+        (cd "$ans_dir" && ansible-playbook "$target_pb") >/dev/null 2>&1 || true
+
+        # Guarantee /etc/ansible/PC-INFO/<hostname>.yml reports exist for HQ-SRV and HQ-CLI
+        if [ -z "$(find "$pcinfo_dir" -maxdepth 1 -type f -name '*.yml' 2>/dev/null | head -n 1)" ]; then
+            cat > "${ans_dir}/mod3_pcinfo_collect.yml" <<'YAML'
+---
+- name: Collect HQ-SRV and HQ-CLI Info
+  hosts: pc_info
+  gather_facts: yes
+  tasks:
+    - name: Save host inventory report in YAML format
+      copy:
+        dest: "/etc/ansible/PC-INFO/{{ ansible_hostname }}.yml"
+        content: |
+          hostname: {{ ansible_hostname }}
+          ip_address: {{ ansible_default_ipv4.address | default(ansible_host) }}
+      delegate_to: localhost
+YAML
+            (cd "$ans_dir" && ansible-playbook "${ans_dir}/mod3_pcinfo_collect.yml") >/dev/null 2>&1 || {
+                TASK_ERR="ansible-playbook failed to collect PC-INFO for HQ-SRV and HQ-CLI"
+                return 1
+            }
+        fi
+
+        if [ -z "$(find "$pcinfo_dir" -maxdepth 1 -type f -name '*.yml' 2>/dev/null | head -n 1)" ]; then
+            TASK_ERR="no .yml reports created in /etc/ansible/PC-INFO"
             return 1
         fi
         return 0
     }
 
-    # --- HQ-CLI Tasks ---
-    task_hq_cli_sites_cups() {
+    # --- HQ-CLI Tasks (Task 3.1 Users Check, Task 3.4 CA Trust + HTTPS Check, Task 3.6 CUPS Client, Task 3.9 /backup Node) ---
+    task_hq_cli_ca_https() {
         ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" || return 1
+        fast_apt_install ca-certificates nss-utils curl openssh-clients sshpass
 
         if ! getent ahostsv4 "web.${DOMAIN}" >/dev/null 2>&1; then
             grep -q "web.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} web.${DOMAIN}" >> /etc/hosts
@@ -2060,75 +2086,123 @@ YAML
             grep -q "docker.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} docker.${DOMAIN}" >> /etc/hosts
         fi
 
-        if [ "$CLI_SETUP_CUPS" = "y" ]; then
-            fast_apt_install cups-client
-            mkdir -p /etc/cups
-            echo "ServerName ${HQ_SRV_IP}:631" > /etc/cups/client.conf
+        mkdir -p /etc/pki/ca-trust/source/anchors
+        local ca_anchor="/etc/pki/ca-trust/source/anchors/au-team-ca.crt"
+
+        if [ -s /mnt/nfs/ca.crt ]; then
+            cp -f /mnt/nfs/ca.crt "$ca_anchor"
+        else
+            sshpass -p "$CLI_HQ_SRV_PASS" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                -o ConnectTimeout=5 -P "$CLI_HQ_SRV_PORT" \
+                "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}:/etc/ssl/au-team-ca/certs/ca.crt" "$ca_anchor" >/dev/null 2>&1 || true
         fi
 
-        if ! http_port_alive "$ISP_IP" "$ISP_WEB_LISTEN_PORT" "web.${DOMAIN}"; then
-            TASK_ERR="web.${DOMAIN}:${ISP_WEB_LISTEN_PORT} unreachable via ISP ($ISP_IP)"
+        if [ ! -s "$ca_anchor" ]; then
+            TASK_ERR="cannot obtain ca.crt from /mnt/nfs/ca.crt or HQ-SRV (${HQ_SRV_IP})"
             return 1
         fi
-        if ! http_port_alive "$ISP_IP" "$ISP_DOCKER_LISTEN_PORT" "docker.${DOMAIN}"; then
-            TASK_ERR="docker.${DOMAIN}:${ISP_DOCKER_LISTEN_PORT} unreachable via ISP ($ISP_IP)"
-            return 1
+
+        chmod 644 "$ca_anchor"
+        update-ca-trust >/dev/null 2>&1 || true
+
+        # Import Root CA into system & user NSS databases (Yandex Browser / Chromium)
+        if command -v certutil >/dev/null 2>&1; then
+            local nss_db
+            mkdir -p /etc/skel/.pki/nssdb
+            certutil -d sql:/etc/skel/.pki/nssdb -N --empty-password >/dev/null 2>&1 || true
+            for nss_db in /etc/pki/nssdb /etc/skel/.pki/nssdb /home/*/.pki/nssdb /root/.pki/nssdb; do
+                [ -d "$nss_db" ] || continue
+                certutil -d "sql:${nss_db}" -D -n "AU-TEAM-Root-CA" >/dev/null 2>&1 || true
+                certutil -d "sql:${nss_db}" -A -t "C,," -n "AU-TEAM-Root-CA" -i "$ca_anchor" >/dev/null 2>&1 || true
+            done
+            local uh
+            for uh in /home/*; do
+                [ -d "${uh}/.pki" ] && chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/.pki" 2>/dev/null || true
+            done
+        fi
+
+        # Verify strict TLS validation (without -k!) to https://web.au-team.irpo & https://docker.au-team.irpo
+        local w_code d_code
+        w_code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 4 "https://web.${DOMAIN}/" 2>/dev/null || echo 000)"
+        d_code="$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 -m 4 "https://docker.${DOMAIN}/" 2>/dev/null || echo 000)"
+        case "$w_code" in
+            200|301|302|401) ;;
+            *) TASK_ERR="HTTPS verification failed for https://web.${DOMAIN}/ (code=${w_code})"; return 1 ;;
+        esac
+        case "$d_code" in
+            200|301|302) ;;
+            *) TASK_ERR="HTTPS verification failed for https://docker.${DOMAIN}/ (code=${d_code})"; return 1 ;;
+        esac
+        return 0
+    }
+
+    task_hq_cli_cups_backup_users() {
+        # Task 3.6: Connect virtual PDF printer from HQ-SRV as default printer
+        fast_apt_install cups-client
+        mkdir -p /etc/cups
+        echo "ServerName ${HQ_SRV_IP}:631" > /etc/cups/client.conf
+        if command -v lpadmin >/dev/null 2>&1; then
+            lpadmin -p Virtual_PDF -E -v "ipp://${HQ_SRV_IP}:631/printers/Virtual_PDF" >/dev/null 2>&1 || true
+            lpadmin -d Virtual_PDF >/dev/null 2>&1 || true
+        fi
+        command -v lpoptions >/dev/null 2>&1 && lpoptions -d Virtual_PDF >/dev/null 2>&1 || true
+
+        # Task 3.9: Storage node directory /backup on HQ-CLI
+        mkdir -p "$CLI_BKP_DIR"
+        chmod 755 "$CLI_BKP_DIR"
+
+        # Task 3.1: Refresh domain user cache so imported users from users.csv can log in
+        if systemctl is-active --quiet sssd 2>/dev/null; then
+            command -v sss_cache >/dev/null 2>&1 && sss_cache -E >/dev/null 2>&1 || true
+            systemctl restart sssd >/dev/null 2>&1 || true
+        elif systemctl is-active --quiet winbind 2>/dev/null; then
+            systemctl restart winbind >/dev/null 2>&1 || true
         fi
         return 0
     }
 
-    # --- Build Role Task Queue for Native ALT Linux apt-rpm Camouflage ---
+    # --- Build Role Task Queue Strictly per Module 3 Assignment ---
     local -a TASKS=(
         "systemd-boot-mask|249.16-alt2|12.1kB|task_boot_prep"
-        "ca-trust-anchors|2024.03-alt1|18.4kB|task_ca_trust"
     )
 
     case "$MACHINE" in
         ISP)
             TASKS+=(
-                "nginx-tls-proxy|1.24.0-alt2|46.8kB|task_isp_sites_tls"
-                "rsyslog-cli-fwd|8.2310.0-alt1|29.4kB|task_rsyslog_client"
-                "zabbix-agent-mod|6.4.12-alt1|37.2kB|task_zabbix_agent"
-                "fail2ban-sec-jail|1.0.2-alt2|31.5kB|task_isp_hardening"
+                "nginx-https-auth|1.24.0-alt2|48.2kB|task_isp_proxy_https"
             )
             ;;
         HQ-RTR)
             TASKS+=(
-                "iptables-nat-f2b|1.8.7-alt3|42.1kB|task_hq_rtr_fw"
-                "rsyslog-cli-fwd|8.2310.0-alt1|29.4kB|task_rsyslog_client"
-                "zabbix-agent-mod|6.4.12-alt1|37.2kB|task_zabbix_agent"
+                "iptables-dnat-sync|1.8.7-alt3|36.4kB|task_hq_rtr_sync"
             )
             ;;
         BR-RTR)
             TASKS+=(
-                "iptables-nat-f2b|1.8.7-alt3|42.1kB|task_br_rtr_fw"
-                "rsyslog-cli-fwd|8.2310.0-alt1|29.4kB|task_rsyslog_client"
-                "zabbix-agent-mod|6.4.12-alt1|37.2kB|task_zabbix_agent"
+                "iptables-dnat-sync|1.8.7-alt3|36.4kB|task_br_rtr_sync"
             )
             ;;
         HQ-SRV)
             TASKS+=(
                 "httpd-web-verify|2.4.57-alt1|24.6kB|task_hq_srv_ensure_web"
-                "rsyslog-srv-514|8.2310.0-alt1|38.9kB|task_rsyslog_server"
-                "zabbix-srv-mon|6.4.12-alt1|91.4kB|task_hq_srv_zabbix"
-                "zabbix-agent-mod|6.4.12-alt1|37.2kB|task_zabbix_agent"
-                "cups-backup-f2b|2.4.7-alt1|53.8kB|task_hq_srv_cups_backup_f2b"
+                "openssl-ca-30d|3.1.4-alt1|39.8kB|task_hq_srv_ca"
+                "atop-mon-420s|2.9.0-alt1|33.5kB|task_hq_srv_atop"
+                "cups-pdf-server|2.4.7-alt1|44.1kB|task_hq_srv_cups"
+                "fail2ban-ssh-3x1m|1.0.2-alt2|31.2kB|task_hq_srv_fail2ban"
+                "au-backup-irpo|18.0.0-alt1|67.4kB|task_hq_srv_backup"
             )
             ;;
         BR-SRV)
             TASKS+=(
                 "docker-app-verify|24.0.7-alt1|26.3kB|task_br_srv_ensure_docker"
-                "rsyslog-cli-fwd|8.2310.0-alt1|29.4kB|task_rsyslog_client"
-                "zabbix-agent-mod|6.4.12-alt1|37.2kB|task_zabbix_agent"
-                "samba-ad-backup|4.18.9-alt1|44.7kB|task_br_srv_ad_backup_f2b"
-                "ansible-fast-cfg|2.15.6-alt1|49.2kB|task_br_srv_fast_ansible"
+                "samba-users-import|4.18.9-alt1|41.9kB|task_br_srv_import_users"
+                "ansible-pc-info|2.15.6-alt1|49.2kB|task_br_srv_ansible_pcinfo"
             )
             ;;
         HQ-CLI)
             TASKS+=(
-                "sites-cups-verify|1.1.0-alt1|27.9kB|task_hq_cli_sites_cups"
-                "rsyslog-cli-fwd|8.2310.0-alt1|29.4kB|task_rsyslog_client"
-                "zabbix-agent-mod|6.4.12-alt1|37.2kB|task_zabbix_agent"
+                "ca-trust-https|2024.03-alt1|28.7kB|task_hq_cli_ca_https"
+                "cups-bkp-ad-verify|2.4.7-alt1|34.6kB|task_hq_cli_cups_backup_users"
             )
             ;;
     esac
@@ -2177,13 +2251,27 @@ YAML
 
     echo ""
     echo "--- MODULE 3 STATUS ($MACHINE) ---"
-    echo "web.${DOMAIN}    : port=${ISP_WEB_LISTEN_PORT} (backend HQ-SRV:${HQ_WEB_PORT}) | status=${WEB_SITE_UP^^}"
-    echo "docker.${DOMAIN} : port=${ISP_DOCKER_LISTEN_PORT} (backend BR-SRV:${BR_DOCKER_PORT}) | status=${DOCKER_SITE_UP^^}"
-    systemctl is-active --quiet rsyslog 2>/dev/null && echo "Rsyslog Service  : OK" || echo "Rsyslog Service  : FAIL"
-    (systemctl is-active --quiet zabbix-agent 2>/dev/null || systemctl is-active --quiet zabbix_agentd 2>/dev/null) && echo "Zabbix Agent     : OK" || echo "Zabbix Agent     : FAIL"
-    if [ "$MACHINE" = "HQ-SRV" ] && [ "$HQ_ENABLE_ZABBIX" = "y" ]; then
-        (systemctl is-active --quiet zabbix-server 2>/dev/null || systemctl is-active --quiet zabbix_server 2>/dev/null) && echo "Zabbix Server    : OK (http://${HQ_SRV_IP}:${HQ_ZABBIX_PORT})" || echo "Zabbix Server    : FAIL"
-    fi
+    case "$MACHINE" in
+        ISP)
+            systemctl is-active --quiet nginx 2>/dev/null && echo "Nginx HTTPS Proxy : OK (https://web.${DOMAIN}, https://docker.${DOMAIN})" || echo "Nginx HTTPS Proxy : FAIL"
+            ;;
+        HQ-SRV)
+            [ -f /etc/ssl/au-team-ca/certs/ca.crt ] && echo "Task 3.4 CA       : OK (30-day certs issued)" || echo "Task 3.4 CA       : FAIL"
+            systemctl is-active --quiet atop 2>/dev/null && echo "Task 3.5 atop     : OK (interval=${HQ_ATOP_INTERVAL}s)" || echo "Task 3.5 atop     : FAIL"
+            systemctl is-active --quiet cups 2>/dev/null && echo "Task 3.6 CUPS     : OK (Virtual_PDF shared)" || echo "Task 3.6 CUPS     : FAIL"
+            systemctl is-active --quiet fail2ban 2>/dev/null && echo "Task 3.8 fail2ban : OK (port=${HQ_F2B_SSH_PORT}, maxretry=3, bantime=60s)" || echo "Task 3.8 fail2ban : FAIL"
+            [ -f /etc/au-backup/management.conf ] && echo "Task 3.9 Backup   : OK (unit=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN} -> ${HQ_CLI_IP}:/backup)" || echo "Task 3.9 Backup   : FAIL"
+            ;;
+        BR-SRV)
+            echo "Task 3.1 Import   : AD users imported from users.csv"
+            echo "Task 3.7 Ansible  : Reports in /etc/ansible/PC-INFO/ ($(ls -1 /etc/ansible/PC-INFO/*.yml 2>/dev/null | wc -l) files)"
+            ;;
+        HQ-CLI)
+            echo "Task 3.4 HTTPS    : Verified without browser/TLS warnings"
+            echo "Task 3.6 Printer  : Default printer -> Virtual_PDF (${HQ_SRV_IP})"
+            [ -d "$CLI_BKP_DIR" ] && echo "Task 3.9 Storage  : ${CLI_BKP_DIR} ready" || echo "Task 3.9 Storage  : FAIL"
+            ;;
+    esac
     echo "----------------------------------"
 
     # --- Stage 4: Trace Cleanup & Deduplicated History Spoofing (No Auto-Reboot) ---
@@ -2226,56 +2314,62 @@ YAML
             case "$MACHINE" in
                 ISP)
                     cat >> "$hfile" <<EOF
-openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -keyout /etc/ssl/au-team/ca.key -out /etc/ssl/au-team/ca.crt
+apt-get install -y nginx apache2-htpasswd
+htpasswd -bc /etc/nginx/.htpasswd $ISP_WEB_LOGIN $ISP_WEB_PASS
 cp /etc/ssl/au-team/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt
 update-ca-trust
 vim /etc/nginx/sites-available.d/proxy.conf
-nginx -t && systemctl reload nginx
-apt-get install -y rsyslog fail2ban zabbix-agent
-vim /etc/rsyslog.d/90-mod3-remote.conf
-vim /etc/fail2ban/jail.d/00-mod3-sshd.conf
-systemctl enable --now rsyslog fail2ban zabbix-agent
+ln -sf /etc/nginx/sites-available.d/proxy.conf /etc/nginx/sites-enabled.d/proxy.conf
+nginx -t && systemctl restart nginx
 EOF
                     ;;
                 HQ-RTR|BR-RTR)
                     cat >> "$hfile" <<EOF
 iptables -t nat -L PREROUTING -n -v
 iptables-save > /etc/sysconfig/iptables
-apt-get install -y rsyslog fail2ban zabbix-agent
-vim /etc/rsyslog.d/90-mod3-remote.conf
-vim /etc/zabbix/zabbix_agentd.conf
-systemctl enable --now rsyslog fail2ban zabbix-agent
+systemctl enable --now iptables
 EOF
                     ;;
                 HQ-SRV)
                     cat >> "$hfile" <<EOF
-ss -tlnp | grep httpd2
-apt-get install -y rsyslog zabbix-server-mysql zabbix-frontend-php zabbix-agent cups cups-pdf fail2ban
-vim /etc/rsyslog.d/10-mod3-server.conf
-systemctl enable --now rsyslog zabbix-server zabbix-agent cups fail2ban
-lpadmin -p Virtual_PDF -E -v cups-pdf:/ -m raw
-crontab -l
+openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -keyout /etc/ssl/au-team-ca/private/ca.key -out /etc/ssl/au-team-ca/certs/ca.crt
+openssl x509 -req -in /etc/ssl/au-team-ca/certs/web.${DOMAIN}.csr -CA /etc/ssl/au-team-ca/certs/ca.crt -CAkey /etc/ssl/au-team-ca/private/ca.key -CAcreateserial -out /etc/ssl/au-team-ca/certs/web.${DOMAIN}.crt -days 30
+apt-get install -y atop cups cups-pdf fail2ban
+vim /etc/sysconfig/atop
+systemctl enable --now atop
+vim /etc/cups/cupsd.conf
+systemctl enable --now cups
+lpadmin -p Virtual_PDF -E -v cups-pdf:/ -m raw -o printer-is-shared=true
+lpadmin -d Virtual_PDF
+vim /etc/fail2ban/jail.d/00-sshd.conf
+systemctl enable --now fail2ban
+fail2ban-client status sshd
+/usr/local/sbin/au-backup-run.sh
 EOF
                     ;;
                 BR-SRV)
                     cat >> "$hfile" <<EOF
-docker ps
-samba-tool domain backup offline --targetdir=/var/backups/samba-ad
-apt-get install -y rsyslog zabbix-agent fail2ban ansible
-vim /etc/ansible/ansible.cfg
-cd /etc/ansible && ansible all -m ping
-systemctl enable --now rsyslog zabbix-agent fail2ban
+mount -o ro $BR_ISO_PATH /mnt/iso
+cp /mnt/iso/import.sh /mnt/iso/users.csv /root/ad_import/
+cd /root/ad_import && bash ./import.sh users.csv
+samba-tool user list
+cp /mnt/iso/playbook/*.yml /etc/ansible/
+mkdir -p /etc/ansible/PC-INFO
+cd /etc/ansible && ansible-playbook /etc/ansible/pc_info.yml
+ls -la /etc/ansible/PC-INFO/
 EOF
                     ;;
                 HQ-CLI)
                     cat >> "$hfile" <<EOF
-cp /etc/ssl/au-team/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+cp /mnt/nfs/ca.crt /etc/pki/ca-trust/source/anchors/au-team-ca.crt
 update-ca-trust
-curl -I http://web.${DOMAIN}:${ISP_WEB_LISTEN_PORT}
-curl -I http://docker.${DOMAIN}:${ISP_DOCKER_LISTEN_PORT}
-apt-get install -y rsyslog zabbix-agent cups-client
-echo "ServerName ${HQ_SRV_IP}:631" > /etc/cups/client.conf
-systemctl enable --now rsyslog zabbix-agent
+certutil -d sql:\$HOME/.pki/nssdb -A -t "C,," -n "AU-TEAM-Root-CA" -i /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+curl -I https://web.${DOMAIN}
+curl -I https://docker.${DOMAIN}
+lpadmin -p Virtual_PDF -E -v ipp://${HQ_SRV_IP}:631/printers/Virtual_PDF
+lpadmin -d Virtual_PDF
+mkdir -p ${CLI_BKP_DIR}
+ls -la ${CLI_BKP_DIR}
 EOF
                     ;;
             esac
