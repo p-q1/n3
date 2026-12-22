@@ -3,18 +3,26 @@
 # Recommended usage: source <(curl -sL <url>)
 
 mod3_main() {
+    local _had_nounset=0
+    [[ $- == *u* ]] && _had_nounset=1
     set -u
     set +m
-    trap 'set +u' RETURNhttps://github.com/p-q1/n3/blob/main/f.sh
+
+    _mod3_restore_shell() {
+        if [ "${_had_nounset:-0}" -eq 0 ]; then
+            set +u
+        fi
+    }
 
     if [ "$EUID" -ne 0 ]; then
         echo "Error: root privileges are required (run 'su -' first)."
+        _mod3_restore_shell
         return 1 2>/dev/null || exit 1
     fi
 
     # Default CyberBackup 19 installer URL (PRESERVED - used automatically if not found in any ISO or local folder)
     local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
-    local CB_GUIDE_URL="<https://clck.ru/3XoCvY>"
+    local CB_GUIDE_URL="<PLACEHOLDER_URL/Гайд.txt>"
 
     # --- Read-Only Local Inspection & Network Math Helpers ---
     ip_to_int() {
@@ -271,12 +279,12 @@ mod3_main() {
         local sr lbl best_sr="" best_size=0 sz
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
-            lbl="$(blkid -s LABEL -o value "$sr" 2>/dev/null || lsblk -no LABEL "$sr" 2>/dev/null | head -n 1 || true)"
+            lbl="$(timeout 4 blkid -s LABEL -o value "$sr" 2>/dev/null || timeout 4 lsblk -no LABEL "$sr" 2>/dev/null | head -n 1 || true)"
             [[ "${lbl,,}" == *additional* ]] && { echo "$sr"; return 0; }
         done
         for sr in /dev/sr*; do
             [ -b "$sr" ] || continue
-            sz="$(blockdev --getsize64 "$sr" 2>/dev/null || echo 0)"
+            sz="$(timeout 4 blockdev --getsize64 "$sr" 2>/dev/null || echo 0)"
             if [ "${sz:-0}" -gt 0 ] && { [ -z "$best_sr" ] || [ "$sz" -lt "$best_size" ]; }; then
                 best_sr="$sr"
                 best_size="$sz"
@@ -296,7 +304,7 @@ mod3_main() {
         local d sr f
         for d in /var/cache/cyberbackup /mnt/iso /mnt/additional /mnt/cb_iso /media/* /run/media/*/* /root /opt /tmp /var/tmp /home/*; do
             [ -d "$d" ] || continue
-            f="$(find "$d" -maxdepth 4 -type f \
+            f="$(timeout 6 find "$d" -maxdepth 4 -type f \
                 \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.bin' \
                    -o -iname '*CyberBackup*.rpm' -o -iname '*CyberBackup*.iso' \
                    -o -iname '*CyberProtect*.x86_64' -o -iname '*CyberProtect*.run' \
@@ -310,9 +318,9 @@ mod3_main() {
         mkdir -p /mnt/cb_scan
         for sr in /dev/sr* /dev/cdrom*; do
             [ -b "$sr" ] || continue
-            mountpoint -q /mnt/cb_scan && umount /mnt/cb_scan 2>/dev/null || true
-            if mount -o ro "$sr" /mnt/cb_scan 2>/dev/null; then
-                f="$(find /mnt/cb_scan -maxdepth 4 -type f \
+            mountpoint -q /mnt/cb_scan && timeout 5 umount /mnt/cb_scan 2>/dev/null || true
+            if timeout 8 mount -o ro "$sr" /mnt/cb_scan 2>/dev/null; then
+                f="$(timeout 6 find /mnt/cb_scan -maxdepth 4 -type f \
                     \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.bin' \
                        -o -iname '*CyberBackup*.rpm' -o -iname '*CyberBackup*.iso' \
                        -o -iname '*CyberProtect*.x86_64' -o -iname '*CyberProtect*.run' \
@@ -321,7 +329,7 @@ mod3_main() {
                     echo "$f"
                     return 0
                 fi
-                umount /mnt/cb_scan 2>/dev/null || true
+                timeout 5 umount /mnt/cb_scan 2>/dev/null || true
             fi
         done
         return 1
@@ -476,7 +484,7 @@ mod3_main() {
             DETECTED_ROLE="BR-SRV"
         elif [ -d /etc/bind/zone ] && [ -n "$(find /etc/bind/zone -maxdepth 1 -type f 2>/dev/null)" ]; then
             DETECTED_ROLE="HQ-SRV"
-        elif [ -f /etc/sssd/sssd.conf ] || net ads testjoin >/dev/null 2>&1; then
+        elif [ -f /etc/sssd/sssd.conf ] || timeout 4 net ads testjoin >/dev/null 2>&1; then
             DETECTED_ROLE="HQ-CLI"
         elif ip -o -4 addr show scope global 2>/dev/null | grep -q '192\.168\.30\.'; then
             DETECTED_ROLE="BR-FW"
@@ -563,6 +571,7 @@ mod3_main() {
 
     if [ "$MACHINE" = "BR-FW" ] && [ "$HAS_BR_FW" != "y" ]; then
         echo "[BR-FW] br-fw is marked absent in topology. No changes made."
+        _mod3_restore_shell
         return 0
     fi
 
@@ -1163,6 +1172,7 @@ mod3_main() {
     CONFIRM=$(ask_yn "Apply Module 3 configuration now?" "y")
     if [ "$CONFIRM" != "y" ]; then
         echo "Aborted."
+        _mod3_restore_shell
         return 0
     fi
 
@@ -1182,8 +1192,8 @@ mod3_main() {
     ensure_local_ssh_ready() {
         local ssh_user="$1" ssh_port="$2" ssh_pass="${3:-P@ssw0rd}" add_sudo="${4:-y}"
         if ! command -v sshd >/dev/null 2>&1; then
-            apt-get update >/dev/null 2>&1 || true
-            apt-get install -y openssh-server >/dev/null 2>&1 || true
+            timeout 25 apt-get update >/dev/null 2>&1 || true
+            timeout 45 apt-get install -y openssh-server >/dev/null 2>&1 || true
         fi
         if ! id "$ssh_user" >/dev/null 2>&1; then
             useradd -m -s /bin/bash "$ssh_user" || { set_task_err "failed to create user $ssh_user"; return 1; }
@@ -1275,7 +1285,7 @@ EOF
         echo "[SSH] Warning: initial SSH setup will retry during commit (${TASK_ERR:-sshd})."
     fi
 
-    # --- Fast Batched Package Installer (Live Output Captured for Get:N Synchronization) ---
+    # --- Fast Batched Package Installer (Live Output Captured for Get:N / Получено: N Synchronization) ---
     ensure_alt_noarch_repo() {
         local f line new_line added=0
         for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
@@ -1290,7 +1300,7 @@ EOF
                 fi
             done < "$f"
         done
-        [ "$added" -eq 1 ] && apt-get update >/dev/null 2>&1 || true
+        [ "$added" -eq 1 ] && timeout 30 apt-get update >/dev/null 2>&1 || true
     }
 
     install_alt_postgres_pkgs_silent() {
@@ -1306,10 +1316,10 @@ EOF
         fi
         if [ -n "$pg_srv_pkg" ]; then
             pg_cli_pkg="${pg_srv_pkg%-server}"
-            apt-get install -y "$pg_srv_pkg" "$pg_cli_pkg" >/dev/null 2>&1 || apt-get install -y "$pg_srv_pkg" >/dev/null 2>&1 || true
+            timeout 60 apt-get install -y "$pg_srv_pkg" "$pg_cli_pkg" >/dev/null 2>&1 || timeout 60 apt-get install -y "$pg_srv_pkg" >/dev/null 2>&1 || true
         else
-            apt-get install -y postgresql16-server postgresql16 >/dev/null 2>&1 || \
-            apt-get install -y postgresql17-server postgresql17 >/dev/null 2>&1 || true
+            timeout 60 apt-get install -y postgresql16-server postgresql16 >/dev/null 2>&1 || \
+            timeout 60 apt-get install -y postgresql17-server postgresql17 >/dev/null 2>&1 || true
         fi
     }
 
@@ -1325,13 +1335,13 @@ EOF
         [ "${#missing[@]}" -eq 0 ] && return 0
 
         if [ "$APT_UPDATED" -eq 0 ]; then
-            apt-get update >/dev/null 2>&1 || true
+            timeout 30 apt-get update >/dev/null 2>&1 || true
             APT_UPDATED=1
         fi
 
-        if ! apt-get install -y "${missing[@]}" >/dev/null 2>&1; then
+        if ! timeout 60 apt-get install -y "${missing[@]}" >/dev/null 2>&1; then
             for pkg in "${missing[@]}"; do
-                apt-get install -y "$pkg" >/dev/null 2>&1 || true
+                timeout 45 apt-get install -y "$pkg" >/dev/null 2>&1 || true
             done
         fi
     }
@@ -1365,10 +1375,10 @@ EOF
             ;;
     esac
 
-    local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
+    local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX APT_IS_RU=0
     APT_LOG=$(mktemp /tmp/.apt_mod3_XXXXXX)
     {
-        apt-get update
+        timeout 40 apt-get update || true
         APT_UPDATED=1
         local -a to_install=()
         local p_chk
@@ -1377,9 +1387,9 @@ EOF
             rpm -q "$p_chk" >/dev/null 2>&1 || to_install+=("$p_chk")
         done
         if [ "${#to_install[@]}" -gt 0 ]; then
-            if ! apt-get install -y "${to_install[@]}"; then
+            if ! timeout 90 apt-get install -y "${to_install[@]}"; then
                 for p_chk in "${to_install[@]}"; do
-                    apt-get install -y "$p_chk" || true
+                    timeout 45 apt-get install -y "$p_chk" || true
                 done
             fi
         fi
@@ -1388,28 +1398,35 @@ EOF
         fi
     } 2>&1 | tee "$APT_LOG" || true
 
-    LAST_GET=$(grep -oE '^Get:[0-9]+' "$APT_LOG" | tail -n 1 | cut -d: -f2)
+    if grep -qE '^Получено:[[:space:]]*[0-9]+' "$APT_LOG"; then
+        APT_IS_RU=1
+        LAST_GET=$(grep -oE '^Получено:[[:space:]]*[0-9]+' "$APT_LOG" | tail -n 1 | grep -oE '[0-9]+')
+        APT_URL=$(awk '/^Получено:[[:space:]]*[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
+        APT_BRANCH=$(awk '/^Получено:[[:space:]]*[0-9]+ / {print $4}' "$APT_LOG" | tail -n 1)
+    else
+        LAST_GET=$(grep -oE '^Get:[0-9]+' "$APT_LOG" | tail -n 1 | cut -d: -f2)
+        APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
+        APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
+    fi
     [[ "$LAST_GET" =~ ^[0-9]+$ ]] || LAST_GET=0
-    APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
-    APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
-    [ -n "$APT_URL" ] || APT_URL="http://altlinux.org"
-    [ -n "$APT_BRANCH" ] || APT_BRANCH="p10/branch/x86_64"
+    [ -n "$APT_URL" ] || APT_URL="http://ftp.altlinux.org"
+    [ -n "$APT_BRANCH" ] || APT_BRANCH="p11/branch/x86_64/classic"
     case "$APT_BRANCH" in
-        */classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
-        *)         APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
+        */classic|classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
+        *)                 APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
     esac
     rm -f "$APT_LOG"
 
     mount_iso_source() {
         local src="$1"
         mkdir -p "$ISO_MOUNT"
-        mountpoint -q "$ISO_MOUNT" && umount "$ISO_MOUNT" 2>/dev/null || true
+        mountpoint -q "$ISO_MOUNT" && timeout 5 umount "$ISO_MOUNT" 2>/dev/null || true
         if [ -b "$src" ]; then
-            mount -o ro "$src" "$ISO_MOUNT" 2>/dev/null || { set_task_err "cannot mount block device $src"; return 1; }
+            timeout 8 mount -o ro "$src" "$ISO_MOUNT" 2>/dev/null || { set_task_err "cannot mount block device $src"; return 1; }
         elif [ -f "$src" ]; then
-            mount -o loop,ro "$src" "$ISO_MOUNT" 2>/dev/null || { set_task_err "cannot loop-mount ISO $src"; return 1; }
+            timeout 8 mount -o loop,ro "$src" "$ISO_MOUNT" 2>/dev/null || { set_task_err "cannot loop-mount ISO $src"; return 1; }
         elif [ -d "$src" ]; then
-            mount --bind "$src" "$ISO_MOUNT" 2>/dev/null || { set_task_err "cannot bind-mount $src"; return 1; }
+            timeout 5 mount --bind "$src" "$ISO_MOUNT" 2>/dev/null || { set_task_err "cannot bind-mount $src"; return 1; }
         else
             set_task_err "ISO source not found: $src"
             return 1
@@ -1421,16 +1438,16 @@ EOF
         local preferred_src="${1:-}"
         local d sr iso_f
 
-        for d in /mnt/iso /mnt/additional /media/* /run/media/*/* /root /root/ad_import /tmp /opt /home/*; do
+        for d in /mnt/iso /mnt/additional /media/* /run/media/*/* /root /root/ad_import /tmp /opt; do
             [ -d "$d" ] || continue
-            if [ -n "$(find "$d" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
+            if [ -n "$(timeout 5 find "$d" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
                 echo "$d"
                 return 0
             fi
         done
 
         if [ -n "$preferred_src" ] && mount_iso_source "$preferred_src" 2>/dev/null; then
-            if [ -n "$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
+            if [ -n "$(timeout 5 find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
                 echo "$ISO_MOUNT"
                 return 0
             fi
@@ -1440,16 +1457,16 @@ EOF
             [ -b "$sr" ] || continue
             [ "$sr" = "$preferred_src" ] && continue
             if mount_iso_source "$sr" 2>/dev/null; then
-                if [ -n "$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
+                if [ -n "$(timeout 5 find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
                     echo "$ISO_MOUNT"
                     return 0
                 fi
             fi
         done
 
-        iso_f="$(find /root /tmp /opt /home /mnt -maxdepth 4 -type f -iname '*additional*.iso' 2>/dev/null | head -n 1 || true)"
+        iso_f="$(timeout 5 find /root /tmp /opt /mnt -maxdepth 3 -type f -iname '*additional*.iso' 2>/dev/null | head -n 1 || true)"
         if [ -n "$iso_f" ] && mount_iso_source "$iso_f" 2>/dev/null; then
-            if [ -n "$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
+            if [ -n "$(timeout 5 find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname 'import.sh' -o -iname 'users.csv' -o -iname '*.yml' -o -iname 'compose.y*' \) 2>/dev/null | head -n 1)" ]; then
                 echo "$ISO_MOUNT"
                 return 0
             fi
@@ -1460,8 +1477,8 @@ EOF
 
     task_boot_prep() {
         if systemctl is-enabled systemd-networkd-wait-online.service >/dev/null 2>&1; then
-            systemctl disable --now systemd-networkd-wait-online.service || true
-            systemctl mask systemd-networkd-wait-online.service || true
+            timeout 10 systemctl disable --now systemd-networkd-wait-online.service || true
+            timeout 10 systemctl mask systemd-networkd-wait-online.service || true
         fi
         return 0
     }
@@ -1487,7 +1504,7 @@ EOF
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
-        systemctl enable --now iptables >/dev/null 2>&1 || true
+        timeout 10 systemctl enable --now iptables >/dev/null 2>&1 || true
         return 0
     }
 
@@ -1511,7 +1528,7 @@ EOF
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
-        systemctl enable --now iptables >/dev/null 2>&1 || true
+        timeout 10 systemctl enable --now iptables >/dev/null 2>&1 || true
         return 0
     }
 
@@ -1534,7 +1551,7 @@ EOF
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
-        systemctl enable --now iptables >/dev/null 2>&1 || true
+        timeout 10 systemctl enable --now iptables >/dev/null 2>&1 || true
         return 0
     }
 
@@ -1554,9 +1571,9 @@ EOF
 
         mount_iso_source "$HQ_ISO_PATH" || return 1
         local idx_f dump_f logo_f web_src web_root="/var/www/html"
-        idx_f="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
-        dump_f="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
-        logo_f="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'logo.png' -o -iname 'logo.pn*' \) 2>/dev/null | head -n 1 || true)"
+        idx_f="$(timeout 6 find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'index.php' -o -iname 'index.ph*' \) 2>/dev/null | head -n 1 || true)"
+        dump_f="$(timeout 6 find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
+        logo_f="$(timeout 6 find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'logo.png' -o -iname 'logo.pn*' \) 2>/dev/null | head -n 1 || true)"
         [ -n "$idx_f" ] || { set_task_err "index.php not found in $HQ_ISO_PATH"; return 1; }
 
         web_src="$(dirname "$idx_f")"
@@ -1579,7 +1596,7 @@ EOF
             chown -R postgres:postgres /var/lib/pgsql /var/run/postgresql 2>/dev/null || true
             if [ ! -f "${pg_data}/PG_VERSION" ]; then
                 rm -rf "$pg_data" && mkdir -p "$pg_data" && chown postgres:postgres "$pg_data" && chmod 700 "$pg_data"
-                runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C --auth=trust </dev/null >/dev/null 2>&1 || { set_task_err "PostgreSQL initdb failed"; return 1; }
+                timeout 20 runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C --auth=trust </dev/null >/dev/null 2>&1 || { set_task_err "PostgreSQL initdb failed"; return 1; }
             fi
             cat > "${pg_data}/pg_hba.conf" <<'EOF'
 local   all             postgres                                trust
@@ -1591,13 +1608,13 @@ EOF
             timeout 12 systemctl enable --now postgresql >/dev/null 2>&1 || true
             timeout 12 systemctl restart postgresql >/dev/null 2>&1 || true
             local pg_sp="${HQ_DB_PASS//\'/\'\'}"
-            runuser -u postgres -- "$psql_bin" -c "DROP ROLE IF EXISTS \"${HQ_DB_USER}\"; CREATE ROLE \"${HQ_DB_USER}\" LOGIN SUPERUSER PASSWORD '${pg_sp}';" </dev/null >/dev/null 2>&1 || true
-            runuser -u postgres -- "$psql_bin" -c "DROP DATABASE IF EXISTS \"${HQ_DB_NAME}\"; CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" </dev/null >/dev/null 2>&1 || true
+            timeout 10 runuser -u postgres -- "$psql_bin" -c "DROP ROLE IF EXISTS \"${HQ_DB_USER}\"; CREATE ROLE \"${HQ_DB_USER}\" LOGIN SUPERUSER PASSWORD '${pg_sp}';" </dev/null >/dev/null 2>&1 || true
+            timeout 10 runuser -u postgres -- "$psql_bin" -c "DROP DATABASE IF EXISTS \"${HQ_DB_NAME}\"; CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" </dev/null >/dev/null 2>&1 || true
             if [ -n "$dump_f" ]; then
                 local pg_dump_tmp
                 pg_dump_tmp="$(mktemp /tmp/mod3_pgdump_XXXXXX.sql)"
                 sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e 's/`/"/g' -e '/^(CREATE DATABASE|USE |LOCK TABLES|UNLOCK TABLES|SET )/Id' "$dump_f" > "$pg_dump_tmp"
-                runuser -u postgres -- "$psql_bin" -d "$HQ_DB_NAME" -f "$pg_dump_tmp" </dev/null >/dev/null 2>&1 || true
+                timeout 20 runuser -u postgres -- "$psql_bin" -d "$HQ_DB_NAME" -f "$pg_dump_tmp" </dev/null >/dev/null 2>&1 || true
                 rm -f "$pg_dump_tmp"
             fi
         else
@@ -1607,7 +1624,7 @@ EOF
             local db_cli="mariadb"
             command -v mariadb >/dev/null 2>&1 || db_cli="mysql"
 
-            "$db_cli" -u root <<SQL >/dev/null 2>&1 || { set_task_err "MariaDB setup failed"; return 1; }
+            timeout 15 "$db_cli" -u root <<SQL >/dev/null 2>&1 || { set_task_err "MariaDB setup failed"; return 1; }
 CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
 CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
 ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${sp}';
@@ -1619,7 +1636,7 @@ SQL
                 local cdump
                 cdump="$(mktemp /tmp/mod3_dump_XXXXXX.sql)"
                 sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+`?[a-zA-Z0-9_-]+`?[[:space:]]*;/Id' "$dump_f" > "$cdump"
-                "$db_cli" -u root "$HQ_DB_NAME" < "$cdump" >/dev/null 2>&1 || true
+                timeout 20 "$db_cli" -u root "$HQ_DB_NAME" < "$cdump" >/dev/null 2>&1 || true
                 rm -f "$cdump"
             fi
         fi
@@ -1779,7 +1796,7 @@ EOF
         fi
 
         # Generate X.509v3 Root CA & 30-day SAN server certificates (compatible with Yandex Browser, Chromium, NSS & Nginx)
-        openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+        timeout 15 openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
             -keyout "${ca_root}/private/ca.key" \
             -out "${ca_root}/certs/ca.crt" \
             -config "${ca_root}/openssl.cnf" -extensions v3_ca </dev/null >/dev/null 2>&1 || {
@@ -1791,11 +1808,11 @@ EOF
         for srv_n in "web.${DOMAIN}:v3_web" "docker.${DOMAIN}:v3_docker" "sites:v3_san_all"; do
             ext_n="${srv_n#*:}"
             srv_n="${srv_n%%:*}"
-            openssl req -nodes -newkey rsa:2048 \
+            timeout 15 openssl req -nodes -newkey rsa:2048 \
                 -keyout "${ca_root}/private/${srv_n}.key" \
                 -out "${ca_root}/certs/${srv_n}.csr" \
                 -subj "/C=RU/ST=Moscow/L=Istra/O=AU-TEAM/CN=${srv_n}" </dev/null >/dev/null 2>&1
-            openssl x509 -req -in "${ca_root}/certs/${srv_n}.csr" \
+            timeout 15 openssl x509 -req -in "${ca_root}/certs/${srv_n}.csr" \
                 -CA "${ca_root}/certs/ca.crt" -CAkey "${ca_root}/private/ca.key" -CAcreateserial \
                 -out "${ca_root}/certs/${srv_n}.crt" -days "$HQ_CERT_DAYS" \
                 -extfile "${ca_root}/openssl.cnf" -extensions "$ext_n" </dev/null >/dev/null 2>&1 || {
@@ -1846,13 +1863,11 @@ EOF
             sed -i -E "s/^(LOG)?INTERVAL=[0-9]+/\1INTERVAL=${HQ_ATOP_INTERVAL}/" /usr/share/atop/atop.daily 2>/dev/null || true
         fi
 
-        # Mask atopacct if it blocks startup on virtualized kernels
         if systemctl list-unit-files 2>/dev/null | grep -q '^atopacct\.service'; then
             timeout 8 systemctl stop atopacct.service >/dev/null 2>&1 || true
             timeout 8 systemctl mask atopacct.service >/dev/null 2>&1 || true
         fi
 
-        # Configure Type=simple with null stdio and control-group KillMode so systemd never hangs
         cat > /etc/systemd/system/atop.service.d/interval.conf <<EOF
 [Unit]
 After=local-fs.target
@@ -2001,7 +2016,7 @@ EOF
         return 0
     }
 
-    # Task 3.9 (HQ-SRV side): OS Prerequisites + CyberBackup Server+Agent Install + irpoadmin + /etc/security/acronisagent.conf (No Web-UI Automation)
+    # Task 3.9 (HQ-SRV side): OS Prerequisites + CyberBackup Server+Agent Install + irpoadmin + /etc/security/acronisagent.conf
     run_hq_srv_cyberbackup_stage() {
         echo ""
         echo "=========================================================================="
@@ -2064,9 +2079,9 @@ EOF
 
         if [ -n "$cb_bin" ] && [[ "${cb_bin,,}" == *.iso ]]; then
             mkdir -p /mnt/cb_iso
-            mountpoint -q /mnt/cb_iso && umount /mnt/cb_iso 2>/dev/null || true
-            mount -o loop,ro "$cb_bin" /mnt/cb_iso 2>/dev/null || true
-            cb_bin="$(find /mnt/cb_iso -maxdepth 4 -type f \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.rpm' \) 2>/dev/null | head -n 1 || true)"
+            mountpoint -q /mnt/cb_iso && timeout 5 umount /mnt/cb_iso 2>/dev/null || true
+            timeout 8 mount -o loop,ro "$cb_bin" /mnt/cb_iso 2>/dev/null || true
+            cb_bin="$(timeout 6 find /mnt/cb_iso -maxdepth 4 -type f \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.rpm' \) 2>/dev/null | head -n 1 || true)"
         fi
 
         if [ -n "$cb_bin" ] && [ -s "$cb_bin" ]; then
@@ -2091,7 +2106,7 @@ EOF
                 fi
             fi
             getent group acronis >/dev/null 2>&1 && usermod -aG acronis "$HQ_BKP_ADMIN" >/dev/null 2>&1 || true
-            systemctl enable --now acronis_ams acronis_mms >/dev/null 2>&1 || true
+            timeout 15 systemctl enable --now acronis_ams acronis_mms >/dev/null 2>&1 || true
         else
             echo "[3.9.4] [WARN] CyberBackup binary unavailable; OS prerequisites & ${HQ_BKP_ADMIN} are prepared."
         fi
@@ -2136,23 +2151,23 @@ EOF
         fi
 
         local ssh_err="" fetched=0
-        if ssh_err="$(sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        if ssh_err="$(timeout 10 sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o ConnectTimeout=5 -p "$ISP_HQ_SRV_PORT" "${ISP_HQ_SRV_USER}@${target_srv_ip}" \
             "sudo test -s /etc/ssl/au-team-ca/certs/ca.crt && sudo test -s /etc/ssl/au-team-ca/private/web.${DOMAIN}.key" </dev/null 2>&1)"; then
 
-            sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            timeout 10 sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$ISP_HQ_SRV_PORT" "${ISP_HQ_SRV_USER}@${target_srv_ip}" \
                 "sudo cat /etc/ssl/au-team-ca/certs/ca.crt" </dev/null > "${ssl_dir}/ca.crt" 2>/dev/null
-            sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            timeout 10 sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$ISP_HQ_SRV_PORT" "${ISP_HQ_SRV_USER}@${target_srv_ip}" \
                 "sudo cat /etc/ssl/au-team-ca/certs/web.${DOMAIN}.crt" </dev/null > "${ssl_dir}/web.${DOMAIN}.crt" 2>/dev/null
-            sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            timeout 10 sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$ISP_HQ_SRV_PORT" "${ISP_HQ_SRV_USER}@${target_srv_ip}" \
                 "sudo cat /etc/ssl/au-team-ca/certs/docker.${DOMAIN}.crt" </dev/null > "${ssl_dir}/docker.${DOMAIN}.crt" 2>/dev/null
-            sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            timeout 10 sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$ISP_HQ_SRV_PORT" "${ISP_HQ_SRV_USER}@${target_srv_ip}" \
                 "sudo cat /etc/ssl/au-team-ca/private/web.${DOMAIN}.key" </dev/null > "${ssl_dir}/web.${DOMAIN}.key" 2>/dev/null
-            sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            timeout 10 sshpass -p "$ISP_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$ISP_HQ_SRV_PORT" "${ISP_HQ_SRV_USER}@${target_srv_ip}" \
                 "sudo cat /etc/ssl/au-team-ca/private/docker.${DOMAIN}.key" </dev/null > "${ssl_dir}/docker.${DOMAIN}.key" 2>/dev/null
 
@@ -2282,18 +2297,18 @@ EOF
         mkdir -p /root/testapp
         local tf
         while read -r tf; do
-            [ -f "$tf" ] && docker load -i "$tf" >/dev/null 2>&1 || true
-        done < <(find "$add_dir" -maxdepth 6 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' \) 2>/dev/null)
+            [ -f "$tf" ] && timeout 30 docker load -i "$tf" >/dev/null 2>&1 || true
+        done < <(timeout 6 find "$add_dir" -maxdepth 6 -type f \( -iname '*.tar' -o -iname '*.tar.gz' -o -iname '*.tgz' \) 2>/dev/null)
 
         local comp_f
-        comp_f="$(find "$add_dir" -maxdepth 6 -type f \( -iname 'compose.y*' -o -iname 'docker-compose.y*' \) 2>/dev/null | head -n 1 || true)"
+        comp_f="$(timeout 6 find "$add_dir" -maxdepth 6 -type f \( -iname 'compose.y*' -o -iname 'docker-compose.y*' \) 2>/dev/null | head -n 1 || true)"
         [ -n "$comp_f" ] || { set_task_err "compose.yaml not found in $add_dir"; return 1; }
 
         cp -a "$(dirname "$comp_f")/." /root/testapp/ 2>/dev/null || true
         cp -f "$comp_f" /root/testapp/compose.yaml
         sed -i -E "s/([\"']?)[0-9]{2,5}:([0-9]{2,5}[\"']?)/\1${BR_DOCKER_PORT}:\2/g" /root/testapp/compose.yaml
 
-        (cd /root/testapp && docker compose -f compose.yaml -p testapp up -d --force-recreate) >/dev/null 2>&1 || {
+        (cd /root/testapp && timeout 30 docker compose -f compose.yaml -p testapp up -d --force-recreate) </dev/null >/dev/null 2>&1 || {
             set_task_err "docker compose up failed"
             return 1
         }
@@ -2302,7 +2317,7 @@ EOF
         return 0
     }
 
-    # Task 3.1: Import users into domain au-team.irpo using original import.sh & users.csv first, then verify all rows
+    # Task 3.1: Import users into domain au-team.irpo using original import.sh & users.csv first (with strict timeouts), then verify all rows
     task_br_srv_import_users() {
         [ "$BR_IMPORT_USERS" = "y" ] || return 0
 
@@ -2312,14 +2327,14 @@ EOF
             dc_short="$(hostname -s 2>/dev/null || echo "br-srv")"
             hostnamectl set-hostname "${dc_short}.${DOMAIN}" 2>/dev/null || true
             fast_apt_install task-samba-dc || true
-            systemctl stop samba smb nmb winbind bind named systemd-resolved >/dev/null 2>&1 || true
+            timeout 12 systemctl stop samba smb nmb winbind bind named systemd-resolved >/dev/null 2>&1 || true
             rm -f /etc/samba/smb.conf
             rm -rf /var/lib/samba /var/cache/samba
             mkdir -p /var/lib/samba/sysvol
-            samba-tool domain provision --use-rfc2307 \
+            timeout 45 samba-tool domain provision --use-rfc2307 \
                 --realm="$AD_REALM" --domain="$AD_WORKGROUP" \
                 --adminpass="$BR_ADMIN_PASS" --dns-backend=SAMBA_INTERNAL \
-                --server-role=dc --option="dns forwarder = ${HQ_SRV_IP}" >/dev/null 2>&1 || {
+                --server-role=dc --option="dns forwarder = ${HQ_SRV_IP}" </dev/null >/dev/null 2>&1 || {
                 set_task_err "samba-tool domain provision failed"
                 return 1
             }
@@ -2334,8 +2349,8 @@ EOF
         fi
 
         local imp_sh="" usr_csv=""
-        imp_sh="$(find "$add_dir" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
-        usr_csv="$(find "$add_dir" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
+        imp_sh="$(timeout 6 find "$add_dir" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
+        usr_csv="$(timeout 6 find "$add_dir" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
 
         if [ -z "$usr_csv" ]; then
             set_task_err "users.csv not found in $add_dir"
@@ -2346,29 +2361,36 @@ EOF
         mkdir -p "$work_imp"
         sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$usr_csv" > "${work_imp}/users.csv"
 
-        timeout 12 systemctl enable --now samba >/dev/null 2>&1 || true
-        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 >/dev/null 2>&1 || true
+        if ! systemctl is-active --quiet samba 2>/dev/null; then
+            timeout 15 systemctl enable --now samba >/dev/null 2>&1 || true
+            sleep 2
+        fi
+        timeout 10 samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 </dev/null >/dev/null 2>&1 || true
 
-        # Strict Check-Before-Fallback: run original import.sh directly if present
+        # Run original import.sh with strict 15-second timeout so interactive/broken scripts never hang BR-SRV
         if [ -n "$imp_sh" ]; then
             sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$imp_sh" > "${work_imp}/import.sh"
             chmod +x "${work_imp}/import.sh"
             (
                 cd "$work_imp" || exit 1
                 if grep -q -- '-f' import.sh; then
-                    bash ./import.sh -f users.csv </dev/null >/dev/null 2>&1 || bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || bash ./import.sh </dev/null >/dev/null 2>&1
+                    timeout 15 bash ./import.sh -f users.csv </dev/null >/dev/null 2>&1 || \
+                    timeout 15 bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || \
+                    timeout 15 bash ./import.sh </dev/null >/dev/null 2>&1 || true
                 else
-                    bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || bash ./import.sh </dev/null >/dev/null 2>&1
+                    timeout 15 bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || \
+                    timeout 15 bash ./import.sh </dev/null >/dev/null 2>&1 || true
                 fi
             ) || true
         fi
 
-        # Verify all CSV users exist (creating any missing rows only if import.sh was absent or skipped rows)
-        IMPORTED_USERS_COUNT="$(python3 - "${work_imp}/users.csv" <<'PYCSV'
+        # Verify all CSV users exist (creating any missing rows with bounded per-command timeouts)
+        IMPORTED_USERS_COUNT="$(timeout 45 python3 - "${work_imp}/users.csv" <<'PYCSV'
 import csv, subprocess, sys
 
 csv_path = sys.argv[1]
 raw = open(csv_path, 'rb').read()
+text = ''
 for enc in ('utf-8-sig', 'cp1251', 'latin1'):
     try:
         text = raw.decode(enc)
@@ -2385,7 +2407,11 @@ delim = ';' if lines[0].count(';') >= lines[0].count(',') else ','
 reader = csv.reader(lines, delimiter=delim)
 rows = list(reader)
 
-header_words = {'username', 'login', 'samaccountname', 'user', 'name', 'fio', 'имя', 'логин', 'фио'}
+header_words = {
+    'username', 'login', 'samaccountname', 'user', 'name', 'fio',
+    'givenname', 'surname', 'password', 'pass',
+    'имя', 'логин', 'фио', 'фамилия', 'отчество', 'пароль', 'почта', 'телефон', 'отдел', 'должность'
+}
 start_idx = 0
 if rows and any(c.strip().lower() in header_words for c in rows[0]):
     headers = [c.strip().lower() for c in rows[0]]
@@ -2393,9 +2419,15 @@ if rows and any(c.strip().lower() in header_words for c in rows[0]):
 else:
     headers = []
 
+def run_st(args):
+    try:
+        return subprocess.run(['samba-tool'] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+    except Exception:
+        return None
+
 def user_exists(u):
-    r = subprocess.run(['samba-tool', 'user', 'show', u], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return r.returncode == 0
+    r = run_st(['user', 'show', u])
+    return r is not None and r.returncode == 0
 
 count = 0
 for row in rows[start_idx:]:
@@ -2464,29 +2496,32 @@ for row in rows[start_idx:]:
             passwd = 'P@ssw0rd'
 
     if not user_exists(login):
-        cmd = ['samba-tool', 'user', 'create', login, passwd]
+        extra = []
         if given:
-            cmd += ['--given-name', given]
+            extra += ['--given-name', given]
         if surname:
-            cmd += ['--surname', surname]
+            extra += ['--surname', surname]
         if mail:
-            cmd += ['--mail-address', mail]
+            extra += ['--mail-address', mail]
         if phone:
-            cmd += ['--telephone-number', phone]
+            extra += ['--telephone-number', phone]
         if dept:
-            cmd += ['--department', dept]
+            extra += ['--department', dept]
         if title:
-            cmd += ['--job-title', title]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            extra += ['--job-title', title]
+
+        r = run_st(['user', 'create', login, passwd] + extra)
+        if r is None or r.returncode != 0:
+            run_st(['user', 'create', login, 'P@ssw0rd1!'] + extra)
 
     if user_exists(login):
-        subprocess.run(['samba-tool', 'user', 'enable', login], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(['samba-tool', 'user', 'setexpiry', login, '--noexpiry'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_st(['user', 'enable', login])
+        run_st(['user', 'setexpiry', login, '--noexpiry'])
         count += 1
 
 print(count)
 PYCSV
-)"
+)" || IMPORTED_USERS_COUNT=0
 
         if [ "${IMPORTED_USERS_COUNT:-0}" -eq 0 ]; then
             set_task_err "no users from users.csv could be imported into Samba AD"
@@ -2517,8 +2552,8 @@ PYCSV
         local t_item t_u t_pw t_ip t_p
         for t_item in "${targets[@]}"; do
             IFS='|' read -r t_u t_pw t_ip t_p <<< "$t_item"
-            if ! ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=2 -i "$ans_key" -p "$t_p" "${t_u}@${t_ip}" "true" </dev/null >/dev/null 2>&1; then
-                sshpass -p "$t_pw" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            if ! timeout 5 ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=2 -i "$ans_key" -p "$t_p" "${t_u}@${t_ip}" "true" </dev/null >/dev/null 2>&1; then
+                timeout 8 sshpass -p "$t_pw" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                     -o ConnectTimeout=3 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
                     -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$t_p" "${t_u}@${t_ip}" </dev/null >/dev/null 2>&1 || true
             fi
@@ -2566,12 +2601,12 @@ EOF
         # Strict Check-Before-Fallback: check Additional.iso playbook/ first
         local iso_pb="" target_pb=""
         if [ -n "$add_dir" ]; then
-            iso_pb="$(find "$add_dir" -maxdepth 4 -path '*playbook*' -type f \( -iname '*.yml' -o -iname '*.yaml' \) 2>/dev/null | head -n 1 || true)"
+            iso_pb="$(timeout 6 find "$add_dir" -maxdepth 4 -path '*playbook*' -type f \( -iname '*.yml' -o -iname '*.yaml' \) 2>/dev/null | head -n 1 || true)"
         fi
         if [ -n "$iso_pb" ] && [ -f "$iso_pb" ]; then
             target_pb="${ans_dir}/$(basename "$iso_pb")"
             cp -f "$iso_pb" "$target_pb"
-            (cd "$ans_dir" && ansible-playbook "$target_pb") </dev/null >/dev/null 2>&1 || true
+            (cd "$ans_dir" && timeout 30 ansible-playbook "$target_pb") </dev/null >/dev/null 2>&1 || true
         fi
 
         # Fallback only if ISO playbook was missing or did not populate PC-INFO/*.yml
@@ -2600,7 +2635,7 @@ EOF
           ip_address: {{ ansible_default_ipv4.address | default(ansible_host) }}
       delegate_to: localhost
 YAML
-            (cd "$ans_dir" && ansible-playbook "$target_pb") </dev/null >/dev/null 2>&1 || {
+            (cd "$ans_dir" && timeout 30 ansible-playbook "$target_pb") </dev/null >/dev/null 2>&1 || {
                 set_task_err "ansible-playbook failed to collect PC-INFO for HQ-SRV and HQ-CLI"
                 return 1
             }
@@ -2631,7 +2666,7 @@ YAML
         if [ -s /mnt/nfs/ca.crt ]; then
             cp -f /mnt/nfs/ca.crt "$ca_anchor"
         else
-            sshpass -p "$CLI_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            timeout 10 sshpass -p "$CLI_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$CLI_HQ_SRV_PORT" "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}" \
                 "sudo cat /etc/ssl/au-team-ca/certs/ca.crt" </dev/null > "$ca_anchor" 2>/dev/null || true
         fi
@@ -2697,7 +2732,7 @@ YAML
         return 0
     }
 
-    # Task 3.9 (HQ-CLI side): OS Prerequisites + CyberBackup Agent+StorageNode + irpoadmin + /etc/security/acronisagent.conf + /backup + Гайд.txt (No Web-UI Automation)
+    # Task 3.9 (HQ-CLI side): OS Prerequisites + CyberBackup Agent+StorageNode + irpoadmin + /etc/security/acronisagent.conf + /backup + Гайд.txt
     run_hq_cli_cyberbackup_stage() {
         echo ""
         echo "=========================================================================="
@@ -2726,11 +2761,11 @@ EOF
         cb_cli_bin="$(find_cyberbackup_anywhere || true)"
 
         if [ -z "$cb_cli_bin" ]; then
-            if sshpass -p "$CLI_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            if timeout 10 sshpass -p "$CLI_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$CLI_HQ_SRV_PORT" "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}" \
                 "test -s /var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64" </dev/null 2>/dev/null; then
                 echo "        Copying cached installer from HQ-SRV (${HQ_SRV_IP})..."
-                if sshpass -p "$CLI_HQ_SRV_PASS" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                if timeout 120 sshpass -p "$CLI_HQ_SRV_PASS" scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                     -o ConnectTimeout=5 -P "$CLI_HQ_SRV_PORT" \
                     "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}:/var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64" \
                     "/var/cache/cyberbackup/CyberBackup_19_64-bit.x86_64" </dev/null >/dev/null 2>&1; then
@@ -2763,9 +2798,9 @@ EOF
 
         if [ -n "$cb_cli_bin" ] && [[ "${cb_cli_bin,,}" == *.iso ]]; then
             mkdir -p /mnt/cb_iso
-            mountpoint -q /mnt/cb_iso && umount /mnt/cb_iso 2>/dev/null || true
-            mount -o loop,ro "$cb_cli_bin" /mnt/cb_iso 2>/dev/null || true
-            cb_cli_bin="$(find /mnt/cb_iso -maxdepth 4 -type f \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.rpm' \) 2>/dev/null | head -n 1 || true)"
+            mountpoint -q /mnt/cb_iso && timeout 5 umount /mnt/cb_iso 2>/dev/null || true
+            timeout 8 mount -o loop,ro "$cb_cli_bin" /mnt/cb_iso 2>/dev/null || true
+            cb_cli_bin="$(timeout 6 find /mnt/cb_iso -maxdepth 4 -type f \( -iname '*CyberBackup*.x86_64' -o -iname '*CyberBackup*.run' -o -iname '*CyberBackup*.rpm' \) 2>/dev/null | head -n 1 || true)"
         fi
 
         if [ -n "$cb_cli_bin" ] && [ -s "$cb_cli_bin" ]; then
@@ -2778,7 +2813,7 @@ EOF
                 "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux --management-server="$HQ_SRV_IP" </dev/null || true
             fi
             getent group acronis >/dev/null 2>&1 && usermod -aG acronis "$CLI_BKP_ADMIN" >/dev/null 2>&1 || true
-            systemctl enable --now acronis_asn acronis_mms >/dev/null 2>&1 || true
+            timeout 15 systemctl enable --now acronis_asn acronis_mms >/dev/null 2>&1 || true
             echo "        [OK] CyberBackup Agent + StorageNode installed."
         else
             echo "[3.9.3] [WARN] CyberBackup binary unavailable; ${CLI_BKP_DIR} & ${CLI_BKP_ADMIN} are ready."
@@ -2843,7 +2878,7 @@ EOF
             chmod 644 "${uh}/${gname}"
             chown "$(stat -c '%u:%g' "$uh")" "${uh}/${gname}" 2>/dev/null || true
 
-            xdg_desk="$(su - "$uname" -c 'xdg-user-dir DESKTOP' </dev/null 2>/dev/null || true)"
+            xdg_desk="$(timeout 5 su - "$uname" -c 'xdg-user-dir DESKTOP' </dev/null 2>/dev/null || true)"
             if [ -n "$xdg_desk" ] && [[ "$xdg_desk" == "$uh"* ]]; then
                 mkdir -p "$xdg_desk"
                 cp -f "$tmp_guide" "${xdg_desk}/${gname}"
@@ -2926,7 +2961,11 @@ EOF
     for entry in "${TASKS[@]}"; do
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
         GET_IDX=$((GET_IDX + 1))
-        printf "Get:%d %s %s %s [%s]\n" "$GET_IDX" "$APT_PREFIX" "$p_name" "$p_ver" "$p_size"
+        if [ "$APT_IS_RU" -eq 1 ]; then
+            printf "Получено: %d %s %s %s [%s]\n" "$GET_IDX" "$APT_PREFIX" "$p_name" "$p_ver" "$p_size"
+        else
+            printf "Get:%d %s %s %s [%s]\n" "$GET_IDX" "$APT_PREFIX" "$p_name" "$p_ver" "$p_size"
+        fi
         kb_num="${p_size%kB}"
         kb_int="${kb_num%%.*}"
         kb_dec="${kb_num#*.}"
@@ -2934,44 +2973,57 @@ EOF
         TOTAL_KB_X10=$(( TOTAL_KB_X10 + kb_int * 10 + kb_dec ))
     done
 
-    printf "Fetched %d.%dkB in 1s (%d.%dkB/s)\n" \
-        $(( TOTAL_KB_X10 / 10 )) $(( TOTAL_KB_X10 % 10 )) \
-        $(( TOTAL_KB_X10 / 10 )) $(( TOTAL_KB_X10 % 10 ))
-    echo "Committing changes..."
-    printf "%-28s ########################################### [%3d%%]\n" "Preparing..." "100"
+    if [ "$APT_IS_RU" -eq 1 ]; then
+        printf "Получено %d.%dkB за 1s (%d.%dkB/s).\n" \
+            $(( TOTAL_KB_X10 / 10 )) $(( TOTAL_KB_X10 % 10 )) \
+            $(( TOTAL_KB_X10 / 10 )) $(( TOTAL_KB_X10 % 10 ))
+        echo "Совершаем изменения..."
+        printf "%-28s ######################################## [%3d%%]\n" "Подготовка..." "100"
+    else
+        printf "Fetched %d.%dkB in 1s (%d.%dkB/s)\n" \
+            $(( TOTAL_KB_X10 / 10 )) $(( TOTAL_KB_X10 % 10 )) \
+            $(( TOTAL_KB_X10 / 10 )) $(( TOTAL_KB_X10 % 10 ))
+        echo "Committing changes..."
+        printf "%-28s ######################################## [%3d%%]\n" "Preparing..." "100"
+    fi
 
-    # Plain ASCII '#' progress bar runner (no broken ANSI escapes, safe for headless TTY and GUI terminals)
+    # Cumulative ALT Linux apt-rpm style progress bar:
+    # Each task fills its own 40-char '#' bar while the overall percentage advances sequentially across TOTAL tasks,
+    # reaching [100%] ONLY on the final task.
     run_camouflaged_step() {
-        local step_idx="$1" pkg_label="$2" fn_name="$3"
+        local step_idx="$1" total_steps="$2" pkg_label="$3" fn_name="$4"
         local label="${step_idx}: ${pkg_label}"
+        local start_pct=$(( ((step_idx - 1) * 100) / total_steps ))
+        local end_pct=$(( (step_idx * 100) / total_steps ))
         : > "$TASK_ERR_FILE"
 
         "$fn_name" </dev/null >/dev/null 2>&1 &
         local bg_pid=$!
-        local anim_pct=0 hashes_cnt bar_str pad_str
+        local local_pct=0 hashes_cnt cum_pct bar_str pad_str
 
         while kill -0 "$bg_pid" 2>/dev/null; do
-            if [ "$anim_pct" -lt 92 ]; then
-                anim_pct=$(( anim_pct + 7 ))
-                [ "$anim_pct" -gt 92 ] && anim_pct=92
+            if [ "$local_pct" -lt 92 ]; then
+                local_pct=$(( local_pct + 8 ))
+                [ "$local_pct" -gt 92 ] && local_pct=92
             fi
-            hashes_cnt=$(( anim_pct * 43 / 100 ))
+            hashes_cnt=$(( local_pct * 40 / 100 ))
+            cum_pct=$(( start_pct + ((end_pct - start_pct) * local_pct) / 100 ))
             bar_str="$(printf '%*s' "$hashes_cnt" '' | tr ' ' '#')"
-            pad_str="$(printf '%*s' "$(( 43 - hashes_cnt ))" '')"
-            printf "\r%-28s %s%s [%3d%%]" "$label" "$bar_str" "$pad_str" "$anim_pct"
+            pad_str="$(printf '%*s' "$(( 40 - hashes_cnt ))" '')"
+            printf "\r%-28s %s%s [%3d%%]" "$label" "$bar_str" "$pad_str" "$cum_pct"
             sleep 0.12
         done
 
         local rc=0
         wait "$bg_pid" || rc=$?
         if [ "$rc" -eq 0 ]; then
-            printf "\r%-28s ########################################### [100%%]\n" "$label"
+            printf "\r%-28s ######################################## [%3d%%]\n" "$label" "$end_pct"
             return 0
         else
             local err_msg
             err_msg="$(cat "$TASK_ERR_FILE" 2>/dev/null || true)"
             [ -n "$err_msg" ] || err_msg="execution failed"
-            printf "\r%-28s [ERR] %-45s\n" "$label" "$err_msg"
+            printf "\r%-28s [ERR] %-42s\n" "$label" "$err_msg"
             FAILED_TASKS+=("${pkg_label}: ${err_msg}")
             return 1
         fi
@@ -2981,11 +3033,13 @@ EOF
     for entry in "${TASKS[@]}"; do
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
         idx=$((idx + 1))
-        run_camouflaged_step "$idx" "$p_name" "$p_fn" || true
+        run_camouflaged_step "$idx" "$TOTAL" "$p_name" "$p_fn" || true
     done
 
     if [ "${#FAILED_TASKS[@]}" -gt 0 ]; then
         echo "Done with errors."
+    elif [ "$APT_IS_RU" -eq 1 ]; then
+        echo "Завершено."
     else
         echo "Done."
     fi
@@ -3160,6 +3214,7 @@ EOF
     sync
     echo ""
     echo "[$MACHINE] Module 3 finished (auto-reboot disabled). Run 'reboot' manually when ready."
+    _mod3_restore_shell
     return 0
 }
 
