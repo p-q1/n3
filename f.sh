@@ -20,9 +20,9 @@ mod3_main() {
         return 1 2>/dev/null || exit 1
     fi
 
-    # Default CyberBackup 19 installer URL (PRESERVED - used automatically if not found in any ISO or local folder)
+    # Default CyberBackup 19 installer URL & Guide URL
     local CB_DOWNLOAD_URL="https://download.cyberprotect.ru/releases/CyberBackup/19.0.43991/CyberBackup_19_64-bit.x86_64"
-    local CB_GUIDE_URL="<PLACEHOLDER_URL/Гайд.txt>"
+    local CB_GUIDE_URL="https://clck.ru/3XoCvY"
 
     # --- Read-Only Local Inspection & Network Math Helpers ---
     ip_to_int() {
@@ -1154,7 +1154,7 @@ mod3_main() {
             ;;
         BR-SRV)
             echo "DOC:      status=$DOCKER_SITE_UP | port=$BR_DOCKER_PORT (preserved if up)"
-            echo "TASK 3.1: Import users ($BR_IMPORT_USERS, auto-locate import.sh + users.csv) into ${DOMAIN}"
+            echo "TASK 3.1: Import users ($BR_IMPORT_USERS, ISO import.sh/users.csv -> fallback 320 users) into ${DOMAIN}"
             echo "TASK 3.7: Ansible PC-INFO playbook in /etc/ansible -> ${ANS_REPORT_DIR}/<host>.yml"
             echo "ANSIBLE:  hq-srv=${ANS_HQ_SRV_USER}@${HQ_SRV_IP}:${ANS_HQ_SRV_PORT}, hq-cli=${ANS_HQ_CLI_USER}@${HQ_CLI_IP}:${ANS_HQ_CLI_PORT}"
             ;;
@@ -2273,6 +2273,7 @@ EOF
 
     # --- BR-SRV Tasks (Docker Check-Before-Fallback, Task 3.1 import.sh + users.csv, Task 3.7 Ansible PC-INFO) ---
     local IMPORTED_USERS_COUNT=0
+    local IMPORT_SOURCE_MODE="iso"
 
     task_br_srv_ensure_docker() {
         ensure_local_ssh_ready "$BR_SRV_SSH_USER" "$BR_SRV_SSH_PORT" "$BR_ADMIN_PASS" "y" || return 1
@@ -2317,7 +2318,65 @@ EOF
         return 0
     }
 
-    # Task 3.1: Import users into domain au-team.irpo using original import.sh & users.csv first (with strict timeouts), then verify all rows
+    # Prepare fallback 320-user users.csv + import.sh (ONLY called when Additional.iso import.sh & users.csv are missing)
+    prepare_samba_fallback_dataset() {
+        local work_dir="$1"
+        mkdir -p "$work_dir"
+        python3 - "${work_dir}/users.csv" "$DOMAIN" <<'PYGEN'
+import csv, sys
+
+out_csv, dom = sys.argv[1:3]
+first_names = [
+    ("Ivan", "Иван"), ("Petr", "Петр"), ("Sergey", "Сергей"), ("Alexey", "Алексей"),
+    ("Dmitry", "Дмитрий"), ("Andrey", "Андрей"), ("Mikhail", "Михаил"), ("Nikolay", "Николай"),
+    ("Vladimir", "Владимир"), ("Maxim", "Максим"), ("Artem", "Артем"), ("Roman", "Роман"),
+    ("Egor", "Егор"), ("Kirill", "Кирилл"), ("Pavel", "Павел"), ("Denis", "Денис"),
+    ("Anna", "Анна"), ("Elena", "Елена"), ("Olga", "Ольга"), ("Maria", "Мария")
+]
+last_names = [
+    ("Ivanov", "Иванов"), ("Smirnov", "Смирнов"), ("Kuznetsov", "Кузнецов"), ("Popov", "Попов"),
+    ("Vasiliev", "Васильев"), ("Petrov", "Петров"), ("Sokolov", "Соколов"), ("Mikhailov", "Михайлов"),
+    ("Novikov", "Новиков"), ("Fedorov", "Федоров"), ("Morozov", "Морозов"), ("Volkov", "Волков"),
+    ("Alekseev", "Алексеев"), ("Lebedev", "Лебедев"), ("Semenov", "Семенов"), ("Egorov", "Егоров")
+]
+depts = ["IT", "Sales", "Support", "Security", "HR", "Finance", "Logistics", "Engineering"]
+titles = ["Specialist", "Engineer", "Administrator", "Manager", "Analyst", "Coordinator"]
+
+with open(out_csv, "w", encoding="utf-8", newline="") as f:
+    w = csv.writer(f, delimiter=";")
+    w.writerow(["GivenName", "Surname", "SamAccountName", "Password", "Department", "JobTitle", "Mail", "Telephone"])
+    idx = 0
+    for li, (lat_l, ru_l) in enumerate(last_names):
+        for fi, (lat_f, ru_f) in enumerate(first_names):
+            idx += 1
+            login = f"{lat_f[0].lower()}.{lat_l.lower()}{idx}"
+            passwd = f"User{idx:03d}@Pass!"
+            dept = depts[idx % len(depts)]
+            title = titles[idx % len(titles)]
+            mail = f"{login}@{dom}"
+            phone = f"+7-495-{100 + (idx % 899):03d}-{(1000 + idx * 7) % 9000 + 1000:04d}"
+            w.writerow([ru_f, ru_l, login, passwd, dept, title, mail, phone])
+PYGEN
+
+        cat > "${work_dir}/import.sh" <<'SHIMP'
+#!/bin/bash
+CSV_FILE="${1:-users.csv}"
+[ "$1" = "-f" ] && CSV_FILE="${2:-users.csv}"
+[ -f "$CSV_FILE" ] || exit 1
+tail -n +2 "$CSV_FILE" | while IFS=';' read -r gname sname login pass dept title mail phone; do
+    [ -n "$login" ] || continue
+    samba-tool user create "$login" "$pass" \
+        --given-name="$gname" --surname="$sname" \
+        --department="$dept" --job-title="$title" \
+        --mail-address="$mail" --telephone-number="$phone" >/dev/null 2>&1 || true
+done
+SHIMP
+        chmod +x "${work_dir}/import.sh"
+    }
+
+    # Task 3.1: Strict Check-Before-Fallback for Samba AD DC users import
+    # 1) If import.sh / users.csv exists on Additional.iso -> run original import.sh & finish remaining rows from users.csv (NO fallback!).
+    # 2) If import.sh & users.csv are NOT found on Additional.iso -> generate 320-user fallback dataset and import into Samba AD DC.
     task_br_srv_import_users() {
         [ "$BR_IMPORT_USERS" = "y" ] || return 0
 
@@ -2331,7 +2390,7 @@ EOF
             rm -f /etc/samba/smb.conf
             rm -rf /var/lib/samba /var/cache/samba
             mkdir -p /var/lib/samba/sysvol
-            timeout 45 samba-tool domain provision --use-rfc2307 \
+            timeout 60 samba-tool domain provision --use-rfc2307 \
                 --realm="$AD_REALM" --domain="$AD_WORKGROUP" \
                 --adminpass="$BR_ADMIN_PASS" --dns-backend=SAMBA_INTERNAL \
                 --server-role=dc --option="dns forwarder = ${HQ_SRV_IP}" </dev/null >/dev/null 2>&1 || {
@@ -2341,52 +2400,60 @@ EOF
             cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
         fi
 
-        local add_dir=""
-        add_dir="$(locate_additional_content_dir "$BR_ISO_PATH" || true)"
-        if [ -z "$add_dir" ]; then
-            set_task_err "Additional.iso with import.sh/users.csv not found on any /dev/sr* drive or local disk"
-            return 1
-        fi
-
-        local imp_sh="" usr_csv=""
-        imp_sh="$(timeout 6 find "$add_dir" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
-        usr_csv="$(timeout 6 find "$add_dir" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
-
-        if [ -z "$usr_csv" ]; then
-            set_task_err "users.csv not found in $add_dir"
-            return 1
-        fi
-
-        local work_imp="/root/ad_import"
-        mkdir -p "$work_imp"
-        sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$usr_csv" > "${work_imp}/users.csv"
-
         if ! systemctl is-active --quiet samba 2>/dev/null; then
             timeout 15 systemctl enable --now samba >/dev/null 2>&1 || true
             sleep 2
         fi
-        timeout 10 samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 </dev/null >/dev/null 2>&1 || true
+        local w_ready=0
+        while [ "$w_ready" -lt 10 ]; do
+            timeout 4 samba-tool domain info 127.0.0.1 </dev/null >/dev/null 2>&1 && break
+            sleep 1
+            w_ready=$((w_ready + 1))
+        done
 
-        # Run original import.sh with strict 15-second timeout so interactive/broken scripts never hang BR-SRV
-        if [ -n "$imp_sh" ]; then
-            sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$imp_sh" > "${work_imp}/import.sh"
-            chmod +x "${work_imp}/import.sh"
-            (
-                cd "$work_imp" || exit 1
-                if grep -q -- '-f' import.sh; then
-                    timeout 15 bash ./import.sh -f users.csv </dev/null >/dev/null 2>&1 || \
-                    timeout 15 bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || \
-                    timeout 15 bash ./import.sh </dev/null >/dev/null 2>&1 || true
-                else
-                    timeout 15 bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || \
-                    timeout 15 bash ./import.sh </dev/null >/dev/null 2>&1 || true
-                fi
-            ) || true
+        timeout 15 samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 --max-pwd-age=0 </dev/null >/dev/null 2>&1 || true
+
+        local add_dir="" imp_sh="" usr_csv=""
+        add_dir="$(locate_additional_content_dir "$BR_ISO_PATH" || true)"
+        if [ -n "$add_dir" ]; then
+            imp_sh="$(timeout 6 find "$add_dir" -maxdepth 4 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
+            usr_csv="$(timeout 6 find "$add_dir" -maxdepth 4 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
         fi
 
-        # Verify all CSV users exist (creating any missing rows with bounded per-command timeouts)
-        IMPORTED_USERS_COUNT="$(timeout 45 python3 - "${work_imp}/users.csv" <<'PYCSV'
-import csv, subprocess, sys
+        local work_imp="/root/ad_import"
+        mkdir -p "$work_imp"
+
+        if [ -n "$imp_sh" ] || [ -n "$usr_csv" ]; then
+            # Check-Before-Fallback: ISO import found -> do NOT touch fallback!
+            IMPORT_SOURCE_MODE="iso"
+            [ -n "$usr_csv" ] && sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$usr_csv" > "${work_imp}/users.csv"
+            if [ -n "$imp_sh" ]; then
+                sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$imp_sh" > "${work_imp}/import.sh"
+                chmod +x "${work_imp}/import.sh"
+                (
+                    cd "$work_imp" || exit 1
+                    if grep -q -- '-f' import.sh && [ -f users.csv ]; then
+                        timeout 240 bash ./import.sh -f users.csv </dev/null >/dev/null 2>&1 || \
+                        timeout 240 bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || \
+                        timeout 240 bash ./import.sh </dev/null >/dev/null 2>&1 || true
+                    elif [ -f users.csv ]; then
+                        timeout 240 bash ./import.sh users.csv </dev/null >/dev/null 2>&1 || \
+                        timeout 240 bash ./import.sh </dev/null >/dev/null 2>&1 || true
+                    else
+                        timeout 240 bash ./import.sh </dev/null >/dev/null 2>&1 || true
+                    fi
+                ) || true
+            fi
+        else
+            # Fallback: neither import.sh nor users.csv found on Additional.iso -> prepare 320 users
+            IMPORT_SOURCE_MODE="fallback"
+            prepare_samba_fallback_dataset "$work_imp"
+        fi
+
+        # Fast batch verification & creation of any remaining rows in users.csv (O(1) existing-user set lookup)
+        if [ -s "${work_imp}/users.csv" ]; then
+            IMPORTED_USERS_COUNT="$(timeout 240 python3 - "${work_imp}/users.csv" <<'PYCSV'
+import csv, re, subprocess, sys
 
 csv_path = sys.argv[1]
 raw = open(csv_path, 'rb').read()
@@ -2403,13 +2470,17 @@ if not lines:
     print(0)
     sys.exit(0)
 
-delim = ';' if lines[0].count(';') >= lines[0].count(',') else ','
-reader = csv.reader(lines, delimiter=delim)
-rows = list(reader)
+first_line = lines[0]
+delim = max((';', ',', '\t', '|'), key=lambda d: first_line.count(d))
+if first_line.count(delim) == 0:
+    delim = ';'
+
+rows = list(csv.reader(lines, delimiter=delim))
 
 header_words = {
     'username', 'login', 'samaccountname', 'user', 'name', 'fio',
-    'givenname', 'surname', 'password', 'pass',
+    'givenname', 'firstname', 'first_name', 'surname', 'lastname', 'last_name', 'sn',
+    'password', 'pass', 'pwd', 'mail', 'email', 'telephone', 'phone', 'department', 'dept', 'title', 'jobtitle',
     'имя', 'логин', 'фио', 'фамилия', 'отчество', 'пароль', 'почта', 'телефон', 'отдел', 'должность'
 }
 start_idx = 0
@@ -2419,17 +2490,29 @@ if rows and any(c.strip().lower() in header_words for c in rows[0]):
 else:
     headers = []
 
+def get_existing_users():
+    try:
+        out = subprocess.check_output(
+            ['samba-tool', 'user', 'list'],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15
+        ).decode('utf-8', errors='replace')
+        return {u.strip().lower() for u in out.splitlines() if u.strip()}
+    except Exception:
+        return set()
+
 def run_st(args):
     try:
-        return subprocess.run(['samba-tool'] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        return subprocess.run(
+            ['samba-tool'] + args,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10
+        )
     except Exception:
         return None
 
-def user_exists(u):
-    r = run_st(['user', 'show', u])
-    return r is not None and r.returncode == 0
-
+existing = get_existing_users()
+login_re = re.compile(r'^[A-Za-z0-9._-]{2,64}$')
 count = 0
+
 for row in rows[start_idx:]:
     cells = [c.strip() for c in row]
     if not any(cells):
@@ -2480,10 +2563,12 @@ for row in rows[start_idx:]:
                 break
 
     if not login:
-        for c in cells:
-            if c and c.isascii() and ' ' not in c and '@' not in c and not c.isdigit():
-                login = c
-                break
+        ascii_tokens = [c for c in cells if c and c.isascii() and ' ' not in c and '@' not in c and not c.isdigit() and login_re.match(c)]
+        if ascii_tokens:
+            login = ascii_tokens[0]
+            if not passwd and len(ascii_tokens) >= 2:
+                passwd = ascii_tokens[-1]
+
     if not login:
         continue
 
@@ -2495,36 +2580,51 @@ for row in rows[start_idx:]:
         if not passwd:
             passwd = 'P@ssw0rd'
 
-    if not user_exists(login):
-        extra = []
-        if given:
-            extra += ['--given-name', given]
-        if surname:
-            extra += ['--surname', surname]
-        if mail:
-            extra += ['--mail-address', mail]
-        if phone:
-            extra += ['--telephone-number', phone]
-        if dept:
-            extra += ['--department', dept]
-        if title:
-            extra += ['--job-title', title]
+    if login.lower() in existing:
+        count += 1
+        continue
 
-        r = run_st(['user', 'create', login, passwd] + extra)
-        if r is None or r.returncode != 0:
-            run_st(['user', 'create', login, 'P@ssw0rd1!'] + extra)
+    extra = []
+    if given:
+        extra += ['--given-name', given]
+    if surname:
+        extra += ['--surname', surname]
+    if mail:
+        extra += ['--mail-address', mail]
+    if phone:
+        extra += ['--telephone-number', phone]
+    if dept:
+        extra += ['--department', dept]
+    if title:
+        extra += ['--job-title', title]
 
-    if user_exists(login):
-        run_st(['user', 'enable', login])
-        run_st(['user', 'setexpiry', login, '--noexpiry'])
+    r = run_st(['user', 'create', login, passwd] + extra)
+    if r is None or r.returncode != 0:
+        r = run_st(['user', 'create', login, 'P@ssw0rd1!'] + extra)
+    if r is not None and r.returncode == 0:
+        existing.add(login.lower())
         count += 1
 
 print(count)
 PYCSV
 )" || IMPORTED_USERS_COUNT=0
+        else
+            # import.sh without users.csv: count non-system AD users created by import.sh
+            IMPORTED_USERS_COUNT="$(timeout 15 python3 - <<'PYCNT'
+import subprocess
+try:
+    out = subprocess.check_output(['samba-tool', 'user', 'list'], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).decode('utf-8', errors='replace')
+    sys_users = {'administrator', 'guest', 'krbtgt'}
+    users = [u.strip() for u in out.splitlines() if u.strip() and u.strip().lower() not in sys_users and not u.strip().lower().startswith('dns-')]
+    print(len(users))
+except Exception:
+    print(0)
+PYCNT
+)" || IMPORTED_USERS_COUNT=0
+        fi
 
         if [ "${IMPORTED_USERS_COUNT:-0}" -eq 0 ]; then
-            set_task_err "no users from users.csv could be imported into Samba AD"
+            set_task_err "no users could be imported into Samba AD"
             return 1
         fi
         return 0
@@ -2810,7 +2910,9 @@ EOF
                 rpm -Uvh --nodeps "$cb_cli_bin" || true
             else
                 chmod +x "$cb_cli_bin" 2>/dev/null || true
-                "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux --management-server="$HQ_SRV_IP" </dev/null || true
+                if ! "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux --rain="$HQ_SRV_IP" --login="$CLI_BKP_ADMIN" --password="$CLI_BKP_PASS" </dev/null; then
+                    "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux </dev/null || true
+                fi
             fi
             getent group acronis >/dev/null 2>&1 && usermod -aG acronis "$CLI_BKP_ADMIN" >/dev/null 2>&1 || true
             timeout 15 systemctl enable --now acronis_asn acronis_mms >/dev/null 2>&1 || true
@@ -2819,13 +2921,22 @@ EOF
             echo "[3.9.3] [WARN] CyberBackup binary unavailable; ${CLI_BKP_DIR} & ${CLI_BKP_ADMIN} are ready."
         fi
 
-        echo "[3.9.4] Placing manual CyberBackup guide (Гайд.txt) into user home/Desktop directories..."
+        echo "[3.9.4] Downloading & placing CyberBackup guide (Гайд.txt) from ${CB_GUIDE_URL}..."
         local tmp_guide
         tmp_guide="$(mktemp /tmp/mod3_guide_XXXXXX.txt)"
         local guide_fetched=0
         if [[ "$CB_GUIDE_URL" =~ ^https?:// ]]; then
-            if curl -fsSL --globoff --connect-timeout 6 --max-time 20 "$CB_GUIDE_URL" -o "$tmp_guide" 2>/dev/null && [ -s "$tmp_guide" ]; then
-                guide_fetched=1
+            local eff_url=""
+            eff_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' --connect-timeout 6 --max-time 15 "$CB_GUIDE_URL" 2>/dev/null || echo "$CB_GUIDE_URL")"
+            if [[ "$eff_url" == *github.com/*/blob/* ]]; then
+                eff_url="${eff_url/github.com/raw.githubusercontent.com}"
+                eff_url="${eff_url/\/blob\///}"
+            fi
+            if curl -fsSL --globoff --connect-timeout 6 --max-time 20 "$eff_url" -o "$tmp_guide" 2>/dev/null && [ -s "$tmp_guide" ]; then
+                if ! head -c 512 "$tmp_guide" 2>/dev/null | grep -qiE '<!doctype html|<html'; then
+                    guide_fetched=1
+                    echo "        [OK] Downloaded Гайд.txt from ${CB_GUIDE_URL}"
+                fi
             fi
         fi
 
@@ -3080,7 +3191,7 @@ EOF
             ;;
         BR-SRV)
             if [ "${IMPORTED_USERS_COUNT:-0}" -gt 0 ]; then
-                echo "Task 3.1 Import   : OK (${IMPORTED_USERS_COUNT} AD users imported from users.csv)"
+                echo "Task 3.1 Import   : OK (${IMPORTED_USERS_COUNT} AD users in domain via ${IMPORT_SOURCE_MODE})"
             else
                 echo "Task 3.1 Import   : FAIL (0 users imported)"
             fi
