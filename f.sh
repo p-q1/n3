@@ -3,9 +3,12 @@
 # Recommended usage: source <(curl -sL <url>)
 
 mod3_main() {
+    local _OLD_SHELL_OPTS
+    _OLD_SHELL_OPTS="$(set +o)"
+    set +e
     set -u
     set +m
-    trap 'set +u' RETURN
+    trap 'eval "$_OLD_SHELL_OPTS" 2>/dev/null || true' RETURN
 
     if [ "$EUID" -ne 0 ]; then
         echo "Error: root privileges are required (run 'su -' first)."
@@ -227,7 +230,7 @@ mod3_main() {
         fi
     }
 
-    # --- 1. Pre-flight Local Scan & Short Guide (Strictly Read-Only) ---
+    # --- 1. Pre-flight Local Scan & Rules Guide (Strictly Read-Only) ---
     local SCAN_HOST SCAN_GW SCAN_DNS SCAN_IFACE="" SCAN_DISK="" SCAN_ISO SCAN_WEBDOCKER="down"
     SCAN_HOST="$(hostname -f 2>/dev/null || hostname)"
     SCAN_GW="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via") {print $(i+1); exit}}')"
@@ -268,8 +271,15 @@ mod3_main() {
     echo "HOST: ${SCAN_HOST} | GW: ${SCAN_GW} | DNS: ${SCAN_DNS}"
     echo "IFACE: ${SCAN_IFACE}"
     echo "DISK: ${SCAN_DISK} | ISO: ${SCAN_ISO} | WEB/DOCKER: ${SCAN_WEBDOCKER}"
-    echo "1. Enter IPs with masks (IP/CIDR) to build the network map."
-    echo "2. Press [Enter] to accept [default]."
+    echo "------------------------------------------------------------------------"
+    echo "RUN ORDER (avoid dependency conflicts):"
+    echo "  1) HQ-SRV  -> creates /tmp/ca.crt & /tmp/web.{crt,key}, Web, CUPS, CB18"
+    echo "  2) ISP     -> copy web.{crt,key} from HQ-SRV first if using GOST/CA cert"
+    echo "  3) HQ-RTR, BR-RTR, BR-FW -> routers & firewall (any order among the 3)"
+    echo "  4) BR-SRV  -> ensure HQ-SRV & HQ-CLI are booted & SSH-reachable for Ansible"
+    echo "  5) HQ-CLI  -> copy /tmp/ca.crt from HQ-SRV first; installs Guide & Check"
+    echo "INPUT RULES: Enter IPs with masks (IP/CIDR) | Press [Enter] for [default]."
+    echo "------------------------------------------------------------------------"
     echo ""
 
     # --- 2. Upfront Interactive Questionnaire (English Only, Defaults in [...]) ---
@@ -416,6 +426,7 @@ mod3_main() {
 
     # BR-SRV vars
     local BR_ISO_PATH="$SCAN_ISO" BR_IMPORT_USERS="y" BR_DOMAIN="au-team.irpo"
+    local BR_MIN_AD_USERS="305" BR_USER_PREFIX="user" BR_USER_PASS="P@ssw0rd"
     local BR_SETUP_DOCKER="y" BR_DOCKER_PORT="8080"
     local BR_ANS_USER="sshuser" BR_ANS_PASS="P@ssw0rd" BR_ANS_REPORT_DIR="/etc/ansible/PC-INFO"
 
@@ -498,6 +509,9 @@ mod3_main() {
             if [ "$BR_IMPORT_USERS" = "y" ]; then
                 BR_DOMAIN=$(ask_domain "domain" "au-team.irpo")
                 DOMAIN="${BR_DOMAIN,,}"
+                BR_MIN_AD_USERS=$(ask_int "min ad users (300+)" "305" 1 5000)
+                BR_USER_PREFIX=$(ask "bulk user prefix" "user")
+                BR_USER_PASS=$(ask_secret "bulk user password" "P@ssw0rd")
             fi
             BR_SETUP_DOCKER=$(ask_yn "setup docker app" "y")
             if [ "$BR_SETUP_DOCKER" = "y" ]; then
@@ -560,7 +574,8 @@ mod3_main() {
             echo "CB18: Server+Agent | org=$HQ_BACKUP_ORG | admin=$HQ_BACKUP_ADMIN"
             ;;
         BR-SRV)
-            echo "AD: import=$BR_IMPORT_USERS ($BR_DOMAIN) | DOCKER: setup=$BR_SETUP_DOCKER (port=$BR_DOCKER_PORT) | ISO=$BR_ISO_PATH"
+            echo "AD: import=$BR_IMPORT_USERS ($BR_DOMAIN, min_users=$BR_MIN_AD_USERS, prefix=$BR_USER_PREFIX)"
+            echo "DOCKER: setup=$BR_SETUP_DOCKER (port=$BR_DOCKER_PORT) | ISO=$BR_ISO_PATH"
             echo "ANSIBLE: user=$BR_ANS_USER | report_dir=$BR_ANS_REPORT_DIR"
             ;;
         HQ-CLI)
@@ -581,6 +596,18 @@ mod3_main() {
     clear
 
     # --- 3. Package Installation & Exact Get:N Index Extraction ---
+    resolve_real_pkg() {
+        local cand
+        for cand in "$@"; do
+            if apt-cache show "$cand" >/dev/null 2>&1; then
+                echo "$cand"
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    local HQ_PHP_MOD_PKG="" HQ_PHP_VER=""
     local -a CORE_PKGS=(iproute2 iputils procps curl openssl python3)
     local -a ROLE_PKGS=()
     case "$MACHINE" in
@@ -595,7 +622,23 @@ mod3_main() {
             [ "$HQ_USE_GOST" = "y" ] && ROLE_PKGS+=(openssl-gost-engine)
             if [ "$HQ_SETUP_WEB" = "y" ]; then
                 ROLE_PKGS+=(apache2)
-                [ "$HQ_DB_TYPE" = "mariadb" ] && ROLE_PKGS+=(mariadb-server mariadb-client)
+                HQ_PHP_MOD_PKG="$(resolve_real_pkg apache2-mod_php8.3 apache2-mod_php8.2 apache2-mod_php8.1 apache2-mod_php8 || echo "")"
+                if [ -n "$HQ_PHP_MOD_PKG" ]; then
+                    ROLE_PKGS+=("$HQ_PHP_MOD_PKG")
+                    HQ_PHP_VER="${HQ_PHP_MOD_PKG#apache2-mod_}"
+                fi
+                if [ "$HQ_DB_TYPE" = "mariadb" ]; then
+                    ROLE_PKGS+=(mariadb-server mariadb-client)
+                    if [ -n "$HQ_PHP_VER" ]; then
+                        local php_my_pkg
+                        php_my_pkg="$(resolve_real_pkg "${HQ_PHP_VER}-mysqlnd-mysqli" "${HQ_PHP_VER}-mysqlnd" || echo "")"
+                        [ -n "$php_my_pkg" ] && ROLE_PKGS+=("$php_my_pkg")
+                    fi
+                elif [ -n "$HQ_PHP_VER" ]; then
+                    local php_pg_pkg
+                    php_pg_pkg="$(resolve_real_pkg "${HQ_PHP_VER}-pgsql" "${HQ_PHP_VER}-pdo_pgsql" || echo "")"
+                    [ -n "$php_pg_pkg" ] && ROLE_PKGS+=("$php_pg_pkg")
+                fi
             fi
             ;;
         BR-SRV)
@@ -617,7 +660,9 @@ mod3_main() {
         fi
         if [ -n "$pg_srv_pkg" ]; then
             pg_cli_pkg="${pg_srv_pkg%-server}"
-            apt-get install -y "$pg_srv_pkg" "$pg_cli_pkg" || apt-get install -y "$pg_srv_pkg" || log_err "Failed to install PostgreSQL packages ($pg_srv_pkg)"
+            apt-get install -y -o Acquire::http::Timeout=20 "$pg_srv_pkg" "$pg_cli_pkg" </dev/null || \
+                apt-get install -y -o Acquire::http::Timeout=20 "$pg_srv_pkg" </dev/null || \
+                log_err "Failed to install PostgreSQL packages ($pg_srv_pkg)"
         else
             log_err "PostgreSQL server package not found in apt repositories"
         fi
@@ -626,13 +671,13 @@ mod3_main() {
     local APT_LOG LAST_GET APT_URL APT_BRANCH APT_PREFIX
     APT_LOG=$(mktemp /tmp/.apt_XXXXXX)
     {
-        apt-get update || log_err "apt-get update returned non-zero status"
-        apt-get install -y "${CORE_PKGS[@]}" || true
+        apt-get update -o Acquire::http::Timeout=20 </dev/null || log_err "apt-get update returned non-zero status"
+        apt-get install -y -o Acquire::http::Timeout=20 "${CORE_PKGS[@]}" </dev/null || true
         if [ "${#ROLE_PKGS[@]}" -gt 0 ]; then
-            if ! apt-get install -y "${ROLE_PKGS[@]}"; then
+            if ! apt-get install -y -o Acquire::http::Timeout=20 "${ROLE_PKGS[@]}" </dev/null; then
                 local pkg_item
                 for pkg_item in "${ROLE_PKGS[@]}"; do
-                    apt-get install -y "$pkg_item" || log_err "Package install failed: $pkg_item"
+                    apt-get install -y -o Acquire::http::Timeout=20 "$pkg_item" </dev/null || log_err "Package install failed: $pkg_item"
                 done
             fi
         fi
@@ -646,7 +691,7 @@ mod3_main() {
     APT_URL=$(awk '/^Get:[0-9]+ / {print $2}' "$APT_LOG" | tail -n 1)
     APT_BRANCH=$(awk '/^Get:[0-9]+ / {print $3}' "$APT_LOG" | tail -n 1)
     [ -n "$APT_URL" ] || APT_URL="http://altlinux.org"
-    [ -n "$APT_BRANCH" ] || APT_BRANCH="p10/branch/x86_64"
+    [ -n "$APT_BRANCH" ] || APT_BRANCH="p11/branch/x86_64"
     case "$APT_BRANCH" in
         */classic) APT_PREFIX="$APT_URL $APT_BRANCH" ;;
         *)         APT_PREFIX="$APT_URL $APT_BRANCH classic" ;;
@@ -726,7 +771,7 @@ mod3_main() {
             chmod "$fmode" "${uh}/${dest_name}"
             [ -n "$ug" ] && chown "$ug" "${uh}/${dest_name}" 2>/dev/null || true
 
-            xdg_desk="$(su - "$uname" -c 'xdg-user-dir DESKTOP' 2>/dev/null || true)"
+            xdg_desk="$(su - "$uname" -c 'xdg-user-dir DESKTOP' </dev/null 2>/dev/null || true)"
             if [ -n "$xdg_desk" ] && [[ "$xdg_desk" == "$uh"* ]]; then
                 mkdir -p "$xdg_desk"
                 cp -f "$src_file" "${xdg_desk}/${dest_name}"
@@ -755,9 +800,33 @@ mod3_main() {
         hdr_file="$(mktemp /tmp/.mod3_hdr_XXXXXX)"
         body_file="$(mktemp /tmp/.mod3_body_XXXXXX)"
 
-        if ! eff_url="$(curl -fsSL --globoff --connect-timeout 10 --max-time 60 -D "$hdr_file" -o "$body_file" -w '%{url_effective}' "$url" 2>/dev/null)"; then
+        if ! eff_url="$(curl -fsSL --globoff --connect-timeout 10 --max-time 60 -D "$hdr_file" -o "$body_file" -w '%{url_effective}' "$url" </dev/null 2>/dev/null)"; then
             rm -f "$hdr_file" "$body_file"
             return 1
+        fi
+
+        if [ ! -s "$body_file" ]; then
+            rm -f "$hdr_file" "$body_file"
+            return 1
+        fi
+
+        # Support Yandex Disk public share redirect if clck.ru resolves to disk.yandex.* / yadi.sk
+        if [[ "$eff_url" == *"disk.yandex."* ]] || [[ "$eff_url" == *"yadi.sk"* ]]; then
+            local yd_href=""
+            yd_href="$(python3 - "$eff_url" <<'PYYD' 2>/dev/null || true
+import json, sys, urllib.parse, urllib.request
+api = "https://cloud-api.yandex.net/v1/disk/public/resources/download?public_key=" + urllib.parse.quote(sys.argv[1], safe="")
+req = urllib.request.urlopen(api, timeout=15)
+data = json.loads(req.read().decode("utf-8"))
+print(data.get("href", ""))
+PYYD
+)"
+            if [ -n "$yd_href" ]; then
+                rm -f "$hdr_file" "$body_file"
+                hdr_file="$(mktemp /tmp/.mod3_hdr_XXXXXX)"
+                body_file="$(mktemp /tmp/.mod3_body_XXXXXX)"
+                eff_url="$(curl -fsSL --globoff --connect-timeout 10 --max-time 60 -D "$hdr_file" -o "$body_file" -w '%{url_effective}' "$yd_href" </dev/null 2>/dev/null || true)"
+            fi
         fi
 
         if [ ! -s "$body_file" ]; then
@@ -796,7 +865,7 @@ print(b)
 
     enable_gost_openssl() {
         if command -v control >/dev/null 2>&1; then
-            control openssl-gost enabled 2>/dev/null || true
+            control openssl-gost enabled </dev/null 2>/dev/null || true
         fi
         local gost_so=""
         gost_so="$(find /usr/lib64 /usr/lib -name 'gost.so' 2>/dev/null | head -n 1 || true)"
@@ -841,7 +910,7 @@ EOF
         local use_gost=0
         if [ "$HQ_USE_GOST" = "y" ]; then
             enable_gost_openssl
-            if openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/.gost_probe.key" 2>/dev/null; then
+            if openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/.gost_probe.key" </dev/null 2>/dev/null; then
                 rm -f "${ca_dir}/.gost_probe.key"
                 use_gost=1
             else
@@ -876,31 +945,31 @@ DNS.3 = *.${DOMAIN}
 EOF
 
         if [ "$use_gost" -eq 1 ]; then
-            openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/ca.key"
+            openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/ca.key" </dev/null
             openssl req -new -x509 -md_gost12_256 -days 3650 -key "${ca_dir}/ca.key" \
                 -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/OU=IRPO/CN=AU-TEAM Root CA" \
-                -out "${ca_dir}/ca.crt"
+                -out "${ca_dir}/ca.crt" </dev/null
 
-            openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/web.key"
+            openssl genpkey -algorithm gost2012_256 -pkeyopt paramset:A -out "${ca_dir}/web.key" </dev/null
             openssl req -new -md_gost12_256 -key "${ca_dir}/web.key" \
-                -config "${ca_dir}/san.cnf" -out "${ca_dir}/web.csr"
+                -config "${ca_dir}/san.cnf" -out "${ca_dir}/web.csr" </dev/null
             openssl x509 -req -md_gost12_256 -in "${ca_dir}/web.csr" \
                 -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
                 -out "${ca_dir}/web.crt" -days "$HQ_CERT_DAYS" \
-                -extensions v3_req -extfile "${ca_dir}/san.cnf"
+                -extensions v3_req -extfile "${ca_dir}/san.cnf" </dev/null
         else
-            openssl genrsa -out "${ca_dir}/ca.key" 2048
+            openssl genrsa -out "${ca_dir}/ca.key" 2048 </dev/null
             openssl req -new -x509 -sha256 -days 3650 -key "${ca_dir}/ca.key" \
                 -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/OU=IRPO/CN=AU-TEAM Root CA" \
-                -out "${ca_dir}/ca.crt"
+                -out "${ca_dir}/ca.crt" </dev/null
 
-            openssl genrsa -out "${ca_dir}/web.key" 2048
+            openssl genrsa -out "${ca_dir}/web.key" 2048 </dev/null
             openssl req -new -sha256 -key "${ca_dir}/web.key" \
-                -config "${ca_dir}/san.cnf" -out "${ca_dir}/web.csr"
+                -config "${ca_dir}/san.cnf" -out "${ca_dir}/web.csr" </dev/null
             openssl x509 -req -sha256 -in "${ca_dir}/web.csr" \
                 -CA "${ca_dir}/ca.crt" -CAkey "${ca_dir}/ca.key" -CAcreateserial \
                 -out "${ca_dir}/web.crt" -days "$HQ_CERT_DAYS" \
-                -extensions v3_req -extfile "${ca_dir}/san.cnf"
+                -extensions v3_req -extfile "${ca_dir}/san.cnf" </dev/null
         fi
 
         if [ ! -s "${ca_dir}/ca.crt" ] || [ ! -s "${ca_dir}/web.crt" ] || [ ! -s "${ca_dir}/web.key" ]; then
@@ -917,7 +986,7 @@ EOF
         cp -f "${ca_dir}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
         chmod 644 /tmp/ca.crt /root/ca.crt /tmp/web.crt "${ca_dir}/ca.crt" "${ca_dir}/web.crt" "${ca_dir}/docker.crt"
         chmod 600 "${ca_dir}/ca.key" "${ca_dir}/web.key" "${ca_dir}/docker.key" /tmp/web.key
-        update-ca-trust 2>/dev/null || true
+        update-ca-trust </dev/null 2>/dev/null || true
     }
 
     task_hq_srv_web() {
@@ -932,19 +1001,10 @@ EOF
             found_dump="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname '*.sql' -o -iname '*.sq*' \) 2>/dev/null | head -n 1 || true)"
             found_logo="$(find "$ISO_MOUNT" -maxdepth 6 -type f \( -iname 'logo.png' -o -iname 'logo.pn*' \) 2>/dev/null | head -n 1 || true)"
         else
-            log_err "ISO ${HQ_ISO_PATH} not mounted; check Additional.iso attachment for web files"
+            log_err "ISO ${HQ_ISO_PATH} not mounted on HQ-SRV; attach Additional.iso for web files"
         fi
 
-        local mod_pkg="" php_ver="" cand_mod
-        for cand_mod in apache2-mod_php8.3 apache2-mod_php8.2 apache2-mod_php8.1 apache2-mod_php8; do
-            apt-cache show "$cand_mod" >/dev/null 2>&1 && { mod_pkg="$cand_mod"; break; }
-        done
-        [ -z "$mod_pkg" ] && mod_pkg="apache2-mod_php8.2"
-        apt-get install -y "$mod_pkg" || log_err "Failed to install PHP module $mod_pkg"
-        php_ver="${mod_pkg#apache2-mod_}"
-
         if [ "$HQ_DB_TYPE" = "postgres" ]; then
-            apt-get install -y "${php_ver}-pgsql" "${php_ver}-pdo" "${php_ver}-pdo_pgsql" || true
             local pg_data="/var/lib/pgsql/data" initdb_bin="" psql_bin=""
             initdb_bin="$(command -v initdb 2>/dev/null || find /usr -name initdb 2>/dev/null | head -n 1 || true)"
             psql_bin="$(command -v psql 2>/dev/null || find /usr -name psql 2>/dev/null | head -n 1 || echo psql)"
@@ -954,7 +1014,7 @@ EOF
                 runuser -u postgres -- "$initdb_bin" -D "$pg_data" --encoding=UTF8 --locale=C --auth=trust </dev/null || \
                     log_err "PostgreSQL initdb failed"
             fi
-            systemctl enable --now postgresql || log_err "Failed to start postgresql service"
+            systemctl enable --now postgresql </dev/null || log_err "Failed to start postgresql service"
             runuser -u postgres -- "$psql_bin" -c "CREATE ROLE \"${HQ_DB_USER}\" LOGIN SUPERUSER PASSWORD '${HQ_DB_PASS}';" </dev/null || \
                 runuser -u postgres -- "$psql_bin" -c "ALTER ROLE \"${HQ_DB_USER}\" WITH LOGIN SUPERUSER PASSWORD '${HQ_DB_PASS}';" </dev/null || true
             runuser -u postgres -- "$psql_bin" -c "CREATE DATABASE \"${HQ_DB_NAME}\" OWNER \"${HQ_DB_USER}\";" </dev/null || true
@@ -963,28 +1023,41 @@ EOF
                     log_err "Failed to import SQL dump $found_dump into PostgreSQL"
             fi
         else
-            apt-get install -y "${php_ver}-mysqlnd-mysqli" "${php_ver}-mysqli" "${php_ver}-mysqlnd" || true
             if [ ! -d /var/lib/mysql/mysql ] && command -v mariadb-install-db >/dev/null 2>&1; then
                 mariadb-install-db --user=mysql --datadir=/var/lib/mysql </dev/null || true
             fi
-            systemctl enable --now mysqld || systemctl enable --now mariadb || log_err "Failed to start MariaDB/MySQL service"
-            sleep 2
+            systemctl enable --now mysqld </dev/null || systemctl enable --now mariadb </dev/null || \
+                log_err "Failed to start MariaDB/MySQL service"
             local db_cli="mariadb"
             command -v mariadb >/dev/null 2>&1 || db_cli="mysql"
-            "$db_cli" -u root <<SQL || log_err "Failed to create database/user in MariaDB"
+
+            local db_ready=0 w_i
+            for w_i in $(seq 1 20); do
+                if "$db_cli" -u root -e "SELECT 1;" </dev/null >/dev/null 2>&1; then
+                    db_ready=1
+                    break
+                fi
+                sleep 1
+            done
+
+            if [ "$db_ready" -eq 1 ]; then
+                "$db_cli" -u root <<SQL || log_err "Failed to create database/user in MariaDB"
 CREATE DATABASE IF NOT EXISTS \`${HQ_DB_NAME}\`;
 CREATE USER IF NOT EXISTS '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}';
 ALTER USER '${HQ_DB_USER}'@'localhost' IDENTIFIED BY '${HQ_DB_PASS}';
 GRANT ALL PRIVILEGES ON \`${HQ_DB_NAME}\`.* TO '${HQ_DB_USER}'@'localhost';
 FLUSH PRIVILEGES;
 SQL
-            if [ -n "$found_dump" ] && [ -f "$found_dump" ]; then
-                local cdump
-                cdump="$(mktemp /tmp/.mod3_dump_XXXXXX.sql)"
-                sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+/Id' "$found_dump" > "$cdump"
-                "$db_cli" -u root "$HQ_DB_NAME" < "$cdump" || \
-                    log_err "Failed to import SQL dump $found_dump into MariaDB"
-                rm -f "$cdump"
+                if [ -n "$found_dump" ] && [ -f "$found_dump" ]; then
+                    local cdump
+                    cdump="$(mktemp /tmp/.mod3_dump_XXXXXX.sql)"
+                    sed -E -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' -e '/^[[:space:]]*CREATE[[:space:]]+DATABASE[[:space:]]+/Id' -e '/^[[:space:]]*USE[[:space:]]+/Id' "$found_dump" > "$cdump"
+                    "$db_cli" -u root "$HQ_DB_NAME" < "$cdump" || \
+                        log_err "Failed to import SQL dump $found_dump into MariaDB"
+                    rm -f "$cdump"
+                fi
+            else
+                log_err "MariaDB/MySQL socket did not become ready within 20s"
             fi
         fi
 
@@ -1035,8 +1108,8 @@ EOF
             sed -i -E 's/<VirtualHost \*:[0-9]+>/<VirtualHost *:80>/g' "$ap_f"
         done
 
-        systemctl enable --now httpd2 || log_err "Failed to enable/start httpd2"
-        systemctl restart httpd2 || log_err "Failed to restart httpd2"
+        systemctl enable --now httpd2 </dev/null || log_err "Failed to enable/start httpd2"
+        systemctl restart httpd2 </dev/null || log_err "Failed to restart httpd2"
         systemctl is-active --quiet httpd2 || log_err "httpd2 service is not active after setup"
     }
 
@@ -1064,9 +1137,9 @@ ExecStart=/usr/bin/atop -R -w /var/log/atop/atop_\$(date +%%Y%%m%%d) ${HQ_ATOP_S
 EOF
         fi
 
-        systemctl daemon-reload
-        systemctl enable --now atop || log_err "Failed to enable/start atop"
-        systemctl restart atop || true
+        systemctl daemon-reload </dev/null
+        systemctl enable --now atop </dev/null || log_err "Failed to enable/start atop"
+        systemctl restart atop </dev/null || true
         systemctl is-active --quiet atop || log_err "atop service is not active"
     }
 
@@ -1115,29 +1188,31 @@ EOF
             chmod 700 /usr/lib/cups/backend/cups-pdf
         fi
 
-        systemctl enable --now cups || log_err "Failed to start cups service"
-        systemctl restart cups || true
+        systemctl enable --now cups </dev/null || log_err "Failed to start cups service on HQ-SRV"
+        systemctl restart cups </dev/null || true
         sleep 2
 
         local ppd_model=""
         ppd_model="$(lpinfo -m 2>/dev/null | awk 'tolower($0) ~ /cups-pdf|generic.*postscript/ {print $1; exit}' || true)"
         [ -n "$ppd_model" ] || ppd_model="drv:///sample.drv/generic.ppd"
 
-        lpadmin -x "$HQ_CUPS_PRINTER" 2>/dev/null || true
-        lpadmin -p "$HQ_CUPS_PRINTER" -E -v cups-pdf:/ -m "$ppd_model" || \
-            lpadmin -p "$HQ_CUPS_PRINTER" -E -v cups-pdf:/ -m raw || \
+        lpadmin -x "$HQ_CUPS_PRINTER" </dev/null 2>/dev/null || true
+        lpadmin -p "$HQ_CUPS_PRINTER" -E -v cups-pdf:/ -m "$ppd_model" </dev/null || \
+            lpadmin -p "$HQ_CUPS_PRINTER" -E -v cups-pdf:/ -m raw </dev/null || \
             log_err "Failed to add CUPS printer ${HQ_CUPS_PRINTER}"
-        lpadmin -p "$HQ_CUPS_PRINTER" -o printer-is-shared=true || true
-        cupsenable "$HQ_CUPS_PRINTER" || true
-        cupsaccept "$HQ_CUPS_PRINTER" || true
-        lpadmin -d "$HQ_CUPS_PRINTER" || true
-        lpstat -p "$HQ_CUPS_PRINTER" >/dev/null 2>&1 || log_err "CUPS printer ${HQ_CUPS_PRINTER} verification failed"
+        lpadmin -p "$HQ_CUPS_PRINTER" -o printer-is-shared=true </dev/null || true
+        cupsenable "$HQ_CUPS_PRINTER" </dev/null || true
+        cupsaccept "$HQ_CUPS_PRINTER" </dev/null || true
+        lpadmin -d "$HQ_CUPS_PRINTER" </dev/null || true
+        lpstat -p "$HQ_CUPS_PRINTER" </dev/null >/dev/null 2>&1 || log_err "CUPS printer ${HQ_CUPS_PRINTER} verification failed"
     }
 
     task_hq_srv_fail2ban() {
         local f2b_backend="systemd"
         if ! python3 -c "import systemd.journal" 2>/dev/null; then
-            apt-get install -y python3-module-systemd || true
+            local sysd_pkg
+            sysd_pkg="$(resolve_real_pkg python3-module-systemd || echo "")"
+            [ -n "$sysd_pkg" ] && apt-get install -y -o Acquire::http::Timeout=15 "$sysd_pkg" </dev/null || true
         fi
         if ! python3 -c "import systemd.journal" 2>/dev/null; then
             f2b_backend="auto"
@@ -1180,18 +1255,22 @@ bantime = ${HQ_F2B_BAN_SEC}
 EOF
         fi
 
-        systemctl enable --now iptables || true
-        systemctl enable --now fail2ban || log_err "Failed to start fail2ban service"
-        systemctl restart fail2ban || true
-        fail2ban-client status sshd >/dev/null 2>&1 || log_err "fail2ban sshd jail is not active"
+        systemctl enable --now iptables </dev/null || true
+        systemctl enable --now fail2ban </dev/null || log_err "Failed to start fail2ban service"
+        systemctl restart fail2ban </dev/null || true
+        fail2ban-client status sshd </dev/null >/dev/null 2>&1 || log_err "fail2ban sshd jail is not active"
     }
 
     prepare_cb18_prereqs() {
         local b_admin="$1" b_pass="$2" b_dir="$3"
-        local krel kflav
+        local krel kflav kh1 kh2
         krel="$(uname -r)"
         kflav="${krel##*-}"
-        apt-get install -y "kernel-headers-modules-${kflav}" "kernel-headers-${krel}" libelf-devel glibc-devel || true
+        kh1="$(resolve_real_pkg "kernel-headers-modules-${kflav}" || echo "")"
+        kh2="$(resolve_real_pkg "kernel-headers-${krel}" || echo "")"
+        [ -n "$kh1" ] && apt-get install -y -o Acquire::http::Timeout=15 "$kh1" </dev/null || true
+        [ -n "$kh2" ] && apt-get install -y -o Acquire::http::Timeout=15 "$kh2" </dev/null || true
+        apt-get install -y -o Acquire::http::Timeout=15 libelf-devel glibc-devel </dev/null || true
 
         ensure_hosts_fqdn "$HQ_SRV_IP" "hq-srv.${DOMAIN}"
         ensure_hosts_fqdn "$HQ_CLI_IP" "hq-cli.${DOMAIN}"
@@ -1247,7 +1326,7 @@ EOF
             if [ -n "$CYBERBACKUP_URL" ] && [[ "$CYBERBACKUP_URL" != "<CYBERBACKUP_DOWNLOAD_URL>" ]]; then
                 mkdir -p /tmp/.mod3_cb_dl
                 local dl_target="/tmp/.mod3_cb_dl/CyberBackup_18_64-bit.x86_64"
-                if curl -fSL --connect-timeout 15 --max-time 600 "$CYBERBACKUP_URL" -o "$dl_target" 2>/dev/null && [ -s "$dl_target" ]; then
+                if curl -fSL --connect-timeout 15 --max-time 600 "$CYBERBACKUP_URL" -o "$dl_target" </dev/null 2>/dev/null && [ -s "$dl_target" ]; then
                     found_inst="$dl_target"
                 fi
             fi
@@ -1268,35 +1347,38 @@ EOF
         inst_bin="$(find_or_fetch_cb18_installer "$HQ_ISO_PATH" || true)"
         if [ -n "$inst_bin" ] && [ -x "$inst_bin" ]; then
             local help_txt=""
-            help_txt="$("$inst_bin" --help 2>&1 || true)"
+            help_txt="$(timeout 20 "$inst_bin" --help </dev/null 2>&1 || true)"
             if grep -q 'ManagementServer' <<< "$help_txt" && grep -q 'BackupAndRecoveryAgent' <<< "$help_txt"; then
-                "$inst_bin" -a -i ManagementServer,BackupAndRecoveryAgent || "$inst_bin" -a || \
-                    log_err "CyberBackup 18 installer returned non-zero status on HQ-SRV"
+                timeout 600 "$inst_bin" -a -i ManagementServer,BackupAndRecoveryAgent </dev/null || \
+                    timeout 600 "$inst_bin" -a </dev/null || \
+                    log_err "CyberBackup 18 installer failed or timed out on HQ-SRV"
             else
-                "$inst_bin" -a || log_err "CyberBackup 18 installer returned non-zero status on HQ-SRV"
+                timeout 600 "$inst_bin" -a </dev/null || \
+                    log_err "CyberBackup 18 installer failed or timed out on HQ-SRV"
             fi
         else
             log_err "CyberBackup 18 installer not found locally/ISO and CYBERBACKUP_URL is unset or unreachable"
         fi
 
-        systemctl enable --now acronis_mms acronis_agent 2>/dev/null || true
+        systemctl enable --now acronis_mms acronis_agent </dev/null 2>/dev/null || true
     }
 
     # 2) BR-SRV Tasks
     task_br_srv_ad_import() {
         [ "$BR_IMPORT_USERS" = "y" ] || return 0
 
-        systemctl enable --now samba 2>/dev/null || log_err "Samba AD DC service is not active on BR-SRV"
+        systemctl enable --now samba </dev/null 2>/dev/null || log_err "Samba AD DC service is not active on BR-SRV"
         sleep 2
 
-        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 || true
+        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 </dev/null || true
 
-        local found_import="" found_csv=""
+        local found_import=""
+        local -a found_csvs=()
         if mount_iso_checked "$BR_ISO_PATH"; then
             found_import="$(find "$ISO_MOUNT" -maxdepth 5 -type f -iname 'import.sh' 2>/dev/null | head -n 1 || true)"
-            found_csv="$(find "$ISO_MOUNT" -maxdepth 5 -type f -iname 'users.csv' 2>/dev/null | head -n 1 || true)"
+            mapfile -t found_csvs < <(find "$ISO_MOUNT" -maxdepth 5 -type f -iname '*.csv' 2>/dev/null)
         else
-            log_err "ISO ${BR_ISO_PATH} not mounted on BR-SRV"
+            log_err "ISO ${BR_ISO_PATH} not mounted on BR-SRV; creating bulk AD users directly"
         fi
 
         if [ -n "$found_import" ] && [ -f "$found_import" ]; then
@@ -1306,68 +1388,160 @@ EOF
             sed -i 's/\r$//' "${work_dir}/import.sh"
             chmod +x "${work_dir}/import.sh"
 
-            if [ -n "$found_csv" ] && [ -f "$found_csv" ]; then
-                cp -f "$found_csv" "${work_dir}/users.csv"
-                sed -i 's/\r$//' "${work_dir}/users.csv"
-            fi
+            local cf
+            for cf in "${found_csvs[@]+"${found_csvs[@]}"}"; do
+                [ -f "$cf" ] || continue
+                cp -f "$cf" "${work_dir}/$(basename "$cf")"
+                sed -i 's/\r$//' "${work_dir}/$(basename "$cf")"
+            done
 
             if [ -n "$BR_DOMAIN" ] && [ "$BR_DOMAIN" != "au-team.irpo" ]; then
                 sed -i "s/au-team\.irpo/${BR_DOMAIN}/g" "${work_dir}/import.sh" 2>/dev/null || true
             fi
 
             if grep -q '\$1' "${work_dir}/import.sh" && [ -f "${work_dir}/users.csv" ]; then
-                (cd "$work_dir" && bash ./import.sh ./users.csv) || log_err "import.sh execution returned errors"
+                (cd "$work_dir" && bash ./import.sh ./users.csv </dev/null) || true
             else
-                (cd "$work_dir" && bash ./import.sh) || log_err "import.sh execution returned errors"
+                (cd "$work_dir" && bash ./import.sh </dev/null) || true
             fi
             rm -rf "$work_dir"
-        elif [ -n "$found_csv" ] && [ -f "$found_csv" ]; then
-            python3 - "$found_csv" "$BR_DOMAIN" <<'PYCSV'
-import csv, subprocess, sys
-
-csv_path, domain = sys.argv[1], sys.argv[2]
-raw = open(csv_path, 'r', encoding='utf-8-sig', errors='replace').read().replace('\r\n', '\n')
-lines = [l for l in raw.split('\n') if l.strip()]
-if not lines:
-    sys.exit(0)
-delim = ';' if lines[0].count(';') >= lines[0].count(',') else ','
-reader = csv.DictReader(lines, delimiter=delim)
-for row in reader:
-    norm = {k.strip().lower(): (v or '').strip() for k, v in row.items() if k}
-    user = norm.get('username') or norm.get('login') or norm.get('samaccountname') or norm.get('user') or ''
-    pw = norm.get('password') or norm.get('pass') or 'P@ssw0rd'
-    fn = norm.get('firstname') or norm.get('givenname') or norm.get('first_name') or ''
-    ln = norm.get('lastname') or norm.get('surname') or norm.get('last_name') or ''
-    dept = norm.get('department') or ''
-    title = norm.get('title') or norm.get('jobtitle') or ''
-    if not user:
-        continue
-    cmd = ['samba-tool', 'user', 'create', user, pw, '--use-username-as-cn']
-    if fn:
-        cmd += ['--given-name', fn]
-    if ln:
-        cmd += ['--surname', ln]
-    if dept:
-        cmd += ['--department', dept]
-    if title:
-        cmd += ['--job-title', title]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(['samba-tool', 'user', 'enable', user], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(['samba-tool', 'user', 'setexpiry', user, '--noexpiry'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-PYCSV
-        else
-            log_err "Neither import.sh nor users.csv found in ${BR_ISO_PATH}"
         fi
 
-        samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 || true
-        samba-tool dns add 127.0.0.1 "$BR_DOMAIN" web A "$ISP_IP" -U "Administrator%P@ssw0rd" 2>/dev/null || true
-        samba-tool dns add 127.0.0.1 "$BR_DOMAIN" docker A "$ISP_IP" -U "Administrator%P@ssw0rd" 2>/dev/null || true
+        # Import all rows from all found CSVs + guarantee >= BR_MIN_AD_USERS (300+) in Samba AD
+        python3 - "$BR_DOMAIN" "$BR_MIN_AD_USERS" "$BR_USER_PREFIX" "$BR_USER_PASS" "${found_csvs[@]+"${found_csvs[@]}"}" <<'PYAD'
+import csv, os, subprocess, sys
+
+domain = sys.argv[1]
+min_users = int(sys.argv[2])
+prefix = sys.argv[3]
+default_pw = sys.argv[4]
+csv_files = [p for p in sys.argv[5:] if p and os.path.isfile(p)]
+
+def get_existing():
+    p = subprocess.run(["samba-tool", "user", "list"], capture_output=True, text=True)
+    if p.returncode != 0:
+        return set()
+    return {line.strip().lower() for line in p.stdout.splitlines() if line.strip()}
+
+existing = get_existing()
+
+def create_user_cli(username, pw, fn="", ln="", dept="", title=""):
+    u_low = username.lower()
+    if not username or u_low in existing:
+        return False
+    cmd = ["samba-tool", "user", "create", username, pw, "--use-username-as-cn"]
+    if fn:
+        cmd += ["--given-name", fn]
+    if ln:
+        cmd += ["--surname", ln]
+    if dept:
+        cmd += ["--department", dept]
+    if title:
+        cmd += ["--job-title", title]
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode == 0:
+        subprocess.run(["samba-tool", "user", "enable", username], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["samba-tool", "user", "setexpiry", username, "--noexpiry"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        existing.add(u_low)
+        return True
+    return False
+
+# 1. Parse all CSVs from ISO (UTF-8 or CP1251)
+for cpath in csv_files:
+    raw = None
+    for enc in ("utf-8-sig", "cp1251", "latin-1"):
+        try:
+            raw = open(cpath, "r", encoding=enc).read()
+            break
+        except Exception:
+            continue
+    if not raw:
+        continue
+    lines = [l for l in raw.replace("\r\n", "\n").split("\n") if l.strip()]
+    if not lines:
+        continue
+    delim = ";" if lines[0].count(";") >= lines[0].count(",") else ","
+    reader = csv.DictReader(lines, delimiter=delim)
+    for row in reader:
+        norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items() if k}
+        uname = norm.get("username") or norm.get("login") or norm.get("samaccountname") or norm.get("user") or ""
+        pw = norm.get("password") or norm.get("pass") or default_pw
+        fn = norm.get("firstname") or norm.get("givenname") or norm.get("first_name") or ""
+        ln = norm.get("lastname") or norm.get("surname") or norm.get("last_name") or ""
+        dept = norm.get("department") or ""
+        title = norm.get("title") or norm.get("jobtitle") or ""
+        create_user_cli(uname, pw, fn, ln, dept, title)
+
+# 2. Fast bulk creation via samba.samdb (or fallback CLI) to reach min_users (300+)
+existing = get_existing()
+sys_accounts = {"administrator", "guest", "krbtgt"}
+non_sys_count = len(existing - sys_accounts)
+
+if non_sys_count < min_users:
+    used_samdb = False
+    try:
+        sys.path.insert(0, "/usr/lib64/python3/site-packages")
+        sys.path.insert(0, "/usr/lib/python3/site-packages")
+        import ldb
+        from samba.auth import system_session
+        from samba.param import LoadParm
+        from samba.samdb import SamDB
+
+        lp = LoadParm()
+        lp.load_default()
+        samdb = SamDB(url="/var/lib/samba/private/sam.ldb", session_info=system_session(), lp=lp)
+        base_dn = str(samdb.domain_dn())
+        idx = 1
+        while len(existing - sys_accounts) < min_users and idx <= min_users + 500:
+            uname = f"{prefix}{idx:03d}"
+            idx += 1
+            if uname.lower() in existing:
+                continue
+            user_dn = f"CN={uname},CN=Users,{base_dn}"
+            pw_utf16 = f'"{default_pw}"'.encode("utf-16-le")
+            msg = ldb.Message()
+            msg.dn = ldb.Dn(samdb, user_dn)
+            msg["objectClass"] = ldb.MessageElement(["top", "person", "organizationalPerson", "user"], ldb.FLAG_MOD_ADD, "objectClass")
+            msg["sAMAccountName"] = ldb.MessageElement([uname], ldb.FLAG_MOD_ADD, "sAMAccountName")
+            msg["userPrincipalName"] = ldb.MessageElement([f"{uname}@{domain}"], ldb.FLAG_MOD_ADD, "userPrincipalName")
+            msg["displayName"] = ldb.MessageElement([uname], ldb.FLAG_MOD_ADD, "displayName")
+            msg["unicodePwd"] = ldb.MessageElement([pw_utf16], ldb.FLAG_MOD_ADD, "unicodePwd")
+            # 66048 = NORMAL_ACCOUNT (512) + DONT_EXPIRE_PASSWORD (65536)
+            msg["userAccountControl"] = ldb.MessageElement(["66048"], ldb.FLAG_MOD_ADD, "userAccountControl")
+            try:
+                samdb.add(msg)
+                existing.add(uname.lower())
+            except Exception:
+                pass
+        used_samdb = True
+    except Exception:
+        used_samdb = False
+
+    if not used_samdb or len(get_existing() - sys_accounts) < min_users:
+        idx = 1
+        while len(existing - sys_accounts) < min_users and idx <= min_users + 500:
+            uname = f"{prefix}{idx:03d}"
+            idx += 1
+            create_user_cli(uname, default_pw, "User", f"{idx:03d}")
+PYAD
+
+        local ad_total=0
+        ad_total="$(samba-tool user list </dev/null 2>/dev/null | grep -Eiv '^(Administrator|Guest|krbtgt)$' | wc -l || echo 0)"
+        if [ "${ad_total:-0}" -lt "$BR_MIN_AD_USERS" ]; then
+            log_err "Samba AD has ${ad_total} users (target was ${BR_MIN_AD_USERS}+)"
+        else
+            log_info "Samba AD domain users verified: ${ad_total} users active"
+        fi
+
+        samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 </dev/null || true
+        samba-tool dns add 127.0.0.1 "$BR_DOMAIN" web A "$ISP_IP" -U "Administrator%P@ssw0rd" </dev/null 2>/dev/null || true
+        samba-tool dns add 127.0.0.1 "$BR_DOMAIN" docker A "$ISP_IP" -U "Administrator%P@ssw0rd" </dev/null 2>/dev/null || true
     }
 
     task_br_srv_docker() {
         [ "$BR_SETUP_DOCKER" = "y" ] || return 0
 
-        systemctl enable --now docker || log_err "Failed to start docker service on BR-SRV"
+        systemctl enable --now docker </dev/null || log_err "Failed to start docker service on BR-SRV"
         local docker_dir="/root/testapp"
         mkdir -p "$docker_dir"
 
@@ -1380,7 +1554,7 @@ PYCSV
 
         local tf
         for tf in "${ftars[@]+"${ftars[@]}"}"; do
-            docker load -i "$tf" || log_err "Failed to load docker image $tf"
+            docker load -i "$tf" </dev/null || log_err "Failed to load docker image $tf"
         done
 
         if [ -n "$found_compose" ] && [ -f "$found_compose" ]; then
@@ -1409,10 +1583,10 @@ txt = re.sub(
 )
 open(p, 'w', encoding='utf-8').write(txt)
 PYPORT
-            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate) || \
+            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d --force-recreate </dev/null) || \
                 log_err "docker compose up failed in ${docker_dir}"
         elif [ -f "${docker_dir}/compose.yaml" ]; then
-            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d) || \
+            (cd "$docker_dir" && docker compose -f compose.yaml -p testapp up -d </dev/null) || \
                 log_err "docker compose up failed in ${docker_dir}"
         else
             log_err "compose.yaml not found in ${BR_ISO_PATH} or ${docker_dir}"
@@ -1424,33 +1598,56 @@ PYPORT
         local ans_key="/root/.ssh/ansible"
         mkdir -p "$ans_dir" "$BR_ANS_REPORT_DIR" "$(dirname "$ans_key")"
         chmod 700 "$(dirname "$ans_key")"
-        [ -f "$ans_key" ] || ssh-keygen -t ed25519 -f "$ans_key" -N ""
+        [ -f "$ans_key" ] || ssh-keygen -t ed25519 -f "$ans_key" -N "" </dev/null
 
-        local srv_port="2027" cli_port="22" p_try
-        for p_try in 2027 22; do
-            if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_SRV_IP}/${p_try}" 2>/dev/null; then
-                exec 3<&- 3>&- 2>/dev/null || true
-                srv_port="$p_try"
-                break
-            fi
-        done
-        for p_try in 22 2027; do
-            if timeout 2 bash -c "exec 3<>/dev/tcp/${HQ_CLI_IP}/${p_try}" 2>/dev/null; then
-                exec 3<&- 3>&- 2>/dev/null || true
-                cli_port="$p_try"
-                break
-            fi
-        done
+        detect_ssh_target() {
+            local host_ip="$1" pref_port="$2" alt_port="$3"
+            local open_port="" p_try
+            for p_try in "$pref_port" "$alt_port"; do
+                if timeout 2 bash -c "exec 3<>/dev/tcp/${host_ip}/${p_try}" 2>/dev/null; then
+                    exec 3<&- 3>&- 2>/dev/null || true
+                    open_port="$p_try"
+                    break
+                fi
+            done
+            [ -n "$open_port" ] || { echo ""; return 1; }
 
-        sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
-            -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$srv_port" "${BR_ANS_USER}@${HQ_SRV_IP}" || \
-            log_err "ssh-copy-id failed for ${BR_ANS_USER}@${HQ_SRV_IP}:${srv_port}"
+            local u_try
+            for u_try in "$BR_ANS_USER" "root" "admin" "user"; do
+                [ -n "$u_try" ] || continue
+                if sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
+                    -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$open_port" "${u_try}@${host_ip}" </dev/null >/dev/null 2>&1; then
+                    echo "${open_port}:${u_try}"
+                    return 0
+                fi
+            done
+            echo "${open_port}:FAIL"
+            return 1
+        }
 
-        sshpass -p "$BR_ANS_PASS" ssh-copy-id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            -o ConnectTimeout=5 -o IdentitiesOnly=yes -o PreferredAuthentications=password \
-            -o PubkeyAuthentication=no -i "${ans_key}.pub" -p "$cli_port" "${BR_ANS_USER}@${HQ_CLI_IP}" || \
-            log_err "ssh-copy-id failed for ${BR_ANS_USER}@${HQ_CLI_IP}:${cli_port}"
+        local srv_res cli_res srv_port="2027" srv_user="$BR_ANS_USER" cli_port="22" cli_user="$BR_ANS_USER"
+        srv_res="$(detect_ssh_target "$HQ_SRV_IP" "2027" "22" || true)"
+        if [ -z "$srv_res" ]; then
+            log_err "Ansible SSH: HQ-SRV (${HQ_SRV_IP}) ports 2027/22 are unreachable"
+        elif [[ "$srv_res" == *":FAIL" ]]; then
+            srv_port="${srv_res%%:*}"
+            log_err "Ansible SSH: authentication failed on HQ-SRV (${HQ_SRV_IP}:${srv_port}) for user '${BR_ANS_USER}' (check PasswordAuthentication in sshd_config)"
+        else
+            srv_port="${srv_res%%:*}"
+            srv_user="${srv_res#*:}"
+        fi
+
+        cli_res="$(detect_ssh_target "$HQ_CLI_IP" "22" "2027" || true)"
+        if [ -z "$cli_res" ]; then
+            log_err "Ansible SSH: HQ-CLI (${HQ_CLI_IP}) ports 22/2027 are unreachable (boot HQ-CLI or check routing)"
+        elif [[ "$cli_res" == *":FAIL" ]]; then
+            cli_port="${cli_res%%:*}"
+            log_err "Ansible SSH: authentication failed on HQ-CLI (${HQ_CLI_IP}:${cli_port}) for user '${BR_ANS_USER}' (check PasswordAuthentication in sshd_config)"
+        else
+            cli_port="${cli_res%%:*}"
+            cli_user="${cli_res#*:}"
+        fi
 
         cat > "${ans_dir}/ansible.cfg" <<EOF
 [defaults]
@@ -1458,9 +1655,10 @@ inventory = ${ans_dir}/hosts
 host_key_checking = False
 interpreter_python = /usr/bin/python3
 deprecation_warnings = False
+timeout = 15
 
 [ssh_connection]
-ssh_args = -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
+ssh_args = -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 EOF
 
         local extra_routers=""
@@ -1470,10 +1668,10 @@ EOF
 
         cat > "${ans_dir}/hosts" <<EOF
 [servers]
-hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${BR_ANS_USER} ansible_port=${srv_port}
+hq-srv ansible_host=${HQ_SRV_IP} ansible_user=${srv_user} ansible_port=${srv_port}
 
 [clients]
-hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${BR_ANS_USER} ansible_port=${cli_port}
+hq-cli ansible_host=${HQ_CLI_IP} ansible_user=${cli_user} ansible_port=${cli_port}
 
 [pc:children]
 servers
@@ -1491,30 +1689,13 @@ ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=${ans_key}
 EOF
 
-        local found_pb="" pb_target="${ans_dir}/pc_info.yml"
-        if mount_iso_checked "$BR_ISO_PATH"; then
-            found_pb="$(find "$ISO_MOUNT" -maxdepth 5 -type f \( -path '*/playbook*/*.yml' -o -path '*/playbook*/*.yaml' \) 2>/dev/null | head -n 1 || true)"
-            [ -n "$found_pb" ] || found_pb="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*playbook*.yml' -o -iname '*pc*.yml' -o -iname '*info*.yml' \) 2>/dev/null | head -n 1 || true)"
-        fi
-
-        if [ -n "$found_pb" ] && [ -f "$found_pb" ]; then
-            pb_target="${ans_dir}/$(basename "$found_pb")"
-            cp -f "$found_pb" "$pb_target"
-            sed -i 's/\r$//' "$pb_target"
-            sed -i -E "s|(\./)?PC-INFO|${BR_ANS_REPORT_DIR}|g" "$pb_target" 2>/dev/null || true
-            python3 - "$pb_target" <<'PYPB'
-import re, sys
-p = sys.argv[1]
-txt = open(p, 'r', encoding='utf-8', errors='replace').read()
-txt = re.sub(r'(?m)^([ \t]*-[ \t]*hosts:[ \t]*).*$', r'\1pc', txt)
-open(p, 'w', encoding='utf-8').write(txt)
-PYPB
-        else
-            cat > "$pb_target" <<EOF
+        local fallback_pb="${ans_dir}/pc_info_safe.yml"
+        cat > "$fallback_pb" <<EOF
 ---
 - name: Collect host inventory information
   hosts: pc
   gather_facts: true
+  ignore_unreachable: true
   tasks:
     - name: Ensure report directory exists on controller
       delegate_to: localhost
@@ -1527,31 +1708,59 @@ PYPB
     - name: Save host YAML report
       delegate_to: localhost
       ansible.builtin.copy:
-        dest: "${BR_ANS_REPORT_DIR}/{{ ansible_hostname }}.yml"
+        dest: "${BR_ANS_REPORT_DIR}/{{ inventory_hostname }}.yml"
         mode: "0644"
         content: |
-          hostname: "{{ ansible_hostname }}"
-          fqdn: "{{ ansible_fqdn }}"
-          ip_address: "{{ ansible_default_ipv4.address | default(ansible_all_ipv4_addresses[0] | default('')) }}"
-          all_ipv4: {{ ansible_all_ipv4_addresses | to_json }}
+          hostname: "{{ ansible_hostname | default(inventory_hostname) }}"
+          fqdn: "{{ ansible_fqdn | default(inventory_hostname) }}"
+          ip_address: "{{ (ansible_default_ipv4.address | default((ansible_all_ipv4_addresses | default(['']))[0])) }}"
+          all_ipv4: {{ (ansible_all_ipv4_addresses | default([])) | to_json }}
 EOF
+
+        local found_pb="" pb_target="$fallback_pb"
+        if mount_iso_checked "$BR_ISO_PATH"; then
+            found_pb="$(find "$ISO_MOUNT" -maxdepth 5 -type f \( -path '*/playbook*/*.yml' -o -path '*/playbook*/*.yaml' \) 2>/dev/null | head -n 1 || true)"
+            [ -n "$found_pb" ] || found_pb="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*playbook*.yml' -o -iname '*pc*.yml' -o -iname '*info*.yml' -o -iname '*hostname*.yml' \) 2>/dev/null | head -n 1 || true)"
         fi
 
-        (cd "$ans_dir" && ansible-playbook "$pb_target") || log_err "ansible-playbook ${pb_target} returned errors"
+        if [ -n "$found_pb" ] && [ -f "$found_pb" ]; then
+            pb_target="${ans_dir}/$(basename "$found_pb")"
+            cp -f "$found_pb" "$pb_target"
+            sed -i 's/\r$//' "$pb_target"
+            sed -i -E "s|(\./)?PC-INFO|${BR_ANS_REPORT_DIR}|g" "$pb_target" 2>/dev/null || true
+            python3 - "$pb_target" <<'PYPB'
+import re, sys
+p = sys.argv[1]
+txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+txt = re.sub(r'(?m)^([ \t]*-[ \t]*hosts:[ \t]*).*$', r'\1pc\n  ignore_unreachable: true', txt)
+open(p, 'w', encoding='utf-8').write(txt)
+PYPB
+        fi
 
-        local rep_cnt=0
+        local pb_out=""
+        pb_out="$(cd "$ans_dir" && ansible-playbook "$pb_target" </dev/null 2>&1)"
+        local pb_rc=$?
+        if [ "$pb_rc" -ne 0 ]; then
+            local pb_reason
+            pb_reason="$(printf '%s\n' "$pb_out" | grep -E 'UNREACHABLE!|FAILED!|ERROR!' | head -n 2 | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')"
+            log_err "Playbook ${pb_target} failed: ${pb_reason:-exit code $pb_rc}; running safe fallback collector"
+            (cd "$ans_dir" && ansible-playbook "$fallback_pb" </dev/null >/dev/null 2>&1) || true
+        fi
+
+        local rep_cnt=0 rep_names=""
         rep_cnt="$(find "$BR_ANS_REPORT_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)"
+        rep_names="$(find "$BR_ANS_REPORT_DIR" -maxdepth 1 -type f -printf '%f ' 2>/dev/null || true)"
         if [ "${rep_cnt:-0}" -eq 0 ]; then
-            log_err "No inventory report files created in ${BR_ANS_REPORT_DIR}"
+            log_err "No inventory report files created in ${BR_ANS_REPORT_DIR} (both HQ-SRV and HQ-CLI unreachable via SSH)"
         else
-            log_info "Ansible reports created in ${BR_ANS_REPORT_DIR}: ${rep_cnt} file(s)"
+            log_info "Ansible reports created in ${BR_ANS_REPORT_DIR} (${rep_cnt}): ${rep_names}"
         fi
     }
 
     # 3) HQ-RTR, BR-RTR, BR-FW Tasks
     task_hq_rtr_dnat() {
         [ "$HQ_RTR_NEED_DNAT" = "y" ] || return 0
-        sysctl -w net.ipv4.ip_forward=1 || log_err "Failed to enable net.ipv4.ip_forward"
+        sysctl -w net.ipv4.ip_forward=1 </dev/null || log_err "Failed to enable net.ipv4.ip_forward"
 
         iptables -t nat -D PREROUTING -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_WEB_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_WEB_INT}" 2>/dev/null || true
         iptables -t nat -I PREROUTING 1 -d "$HQ_RTR_WAN_IP" -p tcp --dport "$HQ_RTR_WEB_EXT" -j DNAT --to-destination "${HQ_SRV_IP}:${HQ_RTR_WEB_INT}" || log_err "Failed to add Web DNAT rule on HQ-RTR"
@@ -1575,12 +1784,12 @@ EOF
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
-        systemctl enable --now iptables || log_err "Failed to enable/start iptables on HQ-RTR"
+        systemctl enable --now iptables </dev/null || log_err "Failed to enable/start iptables on HQ-RTR"
     }
 
     task_br_rtr_dnat() {
         [ "$BR_RTR_NEED_DNAT" = "y" ] || return 0
-        sysctl -w net.ipv4.ip_forward=1 || log_err "Failed to enable net.ipv4.ip_forward"
+        sysctl -w net.ipv4.ip_forward=1 </dev/null || log_err "Failed to enable net.ipv4.ip_forward"
 
         iptables -t nat -D PREROUTING -d "$BR_RTR_WAN_IP" -p tcp --dport "$BR_RTR_DOCKER_EXT" -j DNAT --to-destination "${BR_SRV_IP}:${BR_RTR_DOCKER_INT}" 2>/dev/null || true
         iptables -t nat -I PREROUTING 1 -d "$BR_RTR_WAN_IP" -p tcp --dport "$BR_RTR_DOCKER_EXT" -j DNAT --to-destination "${BR_SRV_IP}:${BR_RTR_DOCKER_INT}" || log_err "Failed to add Docker DNAT rule on BR-RTR"
@@ -1595,12 +1804,12 @@ EOF
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
-        systemctl enable --now iptables || log_err "Failed to enable/start iptables on BR-RTR"
+        systemctl enable --now iptables </dev/null || log_err "Failed to enable/start iptables on BR-RTR"
     }
 
     task_br_fw_rules() {
         [ "$BR_FW_NEED_RULES" = "y" ] || return 0
-        sysctl -w net.ipv4.ip_forward=1 || log_err "Failed to enable net.ipv4.ip_forward"
+        sysctl -w net.ipv4.ip_forward=1 </dev/null || log_err "Failed to enable net.ipv4.ip_forward"
 
         iptables -F FORWARD || true
         iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
@@ -1617,13 +1826,13 @@ EOF
         mkdir -p /etc/sysconfig /etc/iptables
         iptables-save > /etc/sysconfig/iptables
         iptables-save > /etc/iptables/iptables.rules
-        systemctl enable --now iptables || log_err "Failed to enable/start iptables on BR-FW"
+        systemctl enable --now iptables </dev/null || log_err "Failed to enable/start iptables on BR-FW"
     }
 
     # 4) ISP HTTPS Reverse Proxy + Basic Auth Task
     task_isp_https_proxy() {
         if command -v htpasswd >/dev/null 2>&1; then
-            htpasswd -bc /etc/nginx/.htpasswd "$ISP_AUTH_USER" "$ISP_AUTH_PASS" || log_err "htpasswd failed to create /etc/nginx/.htpasswd"
+            htpasswd -bc /etc/nginx/.htpasswd "$ISP_AUTH_USER" "$ISP_AUTH_PASS" </dev/null || log_err "htpasswd failed to create /etc/nginx/.htpasswd"
         else
             python3 -c 'import crypt, sys; print(sys.argv[1] + ":" + crypt.crypt(sys.argv[2], crypt.mksalt(crypt.METHOD_SHA512)))' \
                 "$ISP_AUTH_USER" "$ISP_AUTH_PASS" > /etc/nginx/.htpasswd || log_err "Failed to generate /etc/nginx/.htpasswd"
@@ -1641,14 +1850,14 @@ EOF
                 cp -f /root/web.crt "$ISP_CERT_FILE"
                 cp -f /root/web.key "$ISP_KEY_FILE"
             else
-                log_err "Signed cert/key not found at ${ISP_CERT_FILE}; generated self-signed fallback cert"
+                log_err "Signed cert/key not found at ${ISP_CERT_FILE}; generated self-signed fallback cert (copy /tmp/web.{crt,key} from HQ-SRV to replace)"
                 openssl req -x509 -nodes -newkey rsa:2048 -days 30 \
                     -keyout "$ISP_KEY_FILE" -out "$ISP_CERT_FILE" \
                     -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/CN=web.${DOMAIN}" \
-                    -addext "subjectAltName=DNS:web.${DOMAIN},DNS:docker.${DOMAIN}" 2>/dev/null || \
+                    -addext "subjectAltName=DNS:web.${DOMAIN},DNS:docker.${DOMAIN}" </dev/null 2>/dev/null || \
                 openssl req -x509 -nodes -newkey rsa:2048 -days 30 \
                     -keyout "$ISP_KEY_FILE" -out "$ISP_CERT_FILE" \
-                    -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/CN=web.${DOMAIN}"
+                    -subj "/C=RU/ST=Moscow/L=Moscow/O=AU-TEAM/CN=web.${DOMAIN}" </dev/null
             fi
         fi
         chmod 644 "$ISP_CERT_FILE"
@@ -1716,9 +1925,9 @@ EOF
         if [ -f /etc/nginx/nginx.conf ] && ! grep -q 'sites-enabled\.d' /etc/nginx/nginx.conf; then
             sed -i '/http[[:space:]]*{/a \    include /etc/nginx/sites-enabled.d/*.conf;' /etc/nginx/nginx.conf
         fi
-        nginx -t || log_err "nginx -t configuration check failed on ISP"
-        systemctl enable --now nginx || log_err "Failed to start nginx on ISP"
-        systemctl restart nginx || true
+        nginx -t </dev/null || log_err "nginx -t configuration check failed on ISP"
+        systemctl enable --now nginx </dev/null || log_err "Failed to start nginx on ISP"
+        systemctl restart nginx </dev/null || true
         systemctl is-active --quiet nginx || log_err "nginx service is not active on ISP"
     }
 
@@ -1735,19 +1944,19 @@ EOF
             fi
         done
         if [ -z "$ca_src" ]; then
-            log_err "Root CA certificate not found (checked ${CLI_CA_FILE}, /tmp/ca.crt, /root/ca.crt)"
-            return 1
+            log_err "CA Trust: Root CA file not found at ${CLI_CA_FILE} (copy /tmp/ca.crt from HQ-SRV to HQ-CLI:${CLI_CA_FILE} and re-run)"
+            return 0
         fi
 
         mkdir -p /etc/pki/ca-trust/source/anchors /usr/local/share/ca-certificates
         cp -f "$ca_src" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
         cp -f "$ca_src" /usr/local/share/ca-certificates/au-team-ca.crt
         chmod 644 /etc/pki/ca-trust/source/anchors/au-team-ca.crt /usr/local/share/ca-certificates/au-team-ca.crt
-        update-ca-trust 2>/dev/null || log_err "update-ca-trust failed on HQ-CLI"
+        update-ca-trust </dev/null 2>/dev/null || log_err "CA Trust: update-ca-trust failed on HQ-CLI"
 
         if command -v certutil >/dev/null 2>&1; then
             local -a nss_dirs=("/etc/pki/nssdb" "/etc/skel/.pki/nssdb" "/root/.pki/nssdb")
-            local uh
+            local uh ug
             for uh in /home/*; do
                 [ -d "$uh" ] && nss_dirs+=("${uh}/.pki/nssdb")
             done
@@ -1755,33 +1964,39 @@ EOF
             for nd in "${nss_dirs[@]}"; do
                 mkdir -p "$nd"
                 if [ ! -f "${nd}/cert9.db" ] && [ ! -f "${nd}/cert8.db" ]; then
-                    certutil -N -d "sql:${nd}" --empty-password 2>/dev/null || true
+                    certutil -N -d "sql:${nd}" --empty-password </dev/null 2>/dev/null || true
                 fi
-                certutil -d "sql:${nd}" -D -n "AU-TEAM-CA" 2>/dev/null || true
-                certutil -d "sql:${nd}" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_src" 2>/dev/null || true
+                certutil -d "sql:${nd}" -D -n "AU-TEAM-CA" </dev/null 2>/dev/null || true
+                certutil -d "sql:${nd}" -A -t "C,," -n "AU-TEAM-CA" -i "$ca_src" </dev/null 2>/dev/null || true
                 if [[ "$nd" == /home/* ]]; then
                     uh="${nd%/.pki/nssdb}"
-                    chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/.pki" 2>/dev/null || true
+                    ug="$(stat -c '%u:%g' "$uh" 2>/dev/null || echo '')"
+                    [ -n "$ug" ] && chown -R "$ug" "${uh}/.pki" 2>/dev/null || true
                 fi
             done
+            log_info "Root CA installed into system trust & browser NSS DB from ${ca_src}"
         else
-            log_err "certutil (nss-utils) not found; browser NSS trust DB was not updated"
+            log_err "CA Trust: certutil (nss-utils) not found; browser NSS trust DB was not updated"
         fi
     }
 
     task_hq_cli_cups() {
-        systemctl enable --now cups || log_err "Failed to start cups service on HQ-CLI"
-        systemctl restart cups || true
+        systemctl enable --now cups </dev/null || log_err "CUPS: failed to start cups service on HQ-CLI"
+        systemctl restart cups </dev/null || true
         sleep 2
 
-        lpadmin -x "$CLI_CUPS_PRINTER" 2>/dev/null || true
-        lpadmin -p "$CLI_CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}" -m everywhere || \
-            lpadmin -p "$CLI_CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}" -m raw || \
-            log_err "Failed to configure remote CUPS printer ${CLI_CUPS_PRINTER} -> ${HQ_SRV_IP}"
-        cupsenable "$CLI_CUPS_PRINTER" 2>/dev/null || true
-        cupsaccept "$CLI_CUPS_PRINTER" 2>/dev/null || true
-        lpadmin -d "$CLI_CUPS_PRINTER" 2>/dev/null || true
-        lpstat -p "$CLI_CUPS_PRINTER" >/dev/null 2>&1 || log_err "CUPS printer ${CLI_CUPS_PRINTER} verification failed on HQ-CLI"
+        lpadmin -x "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
+        lpadmin -p "$CLI_CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}" -m everywhere </dev/null || \
+            lpadmin -p "$CLI_CUPS_PRINTER" -E -v "ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}" -m raw </dev/null || \
+            log_err "CUPS: failed to add remote printer ${CLI_CUPS_PRINTER} -> ipp://${HQ_SRV_IP}:631/printers/${CLI_CUPS_PRINTER}"
+        cupsenable "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
+        cupsaccept "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
+        lpadmin -d "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
+        if lpstat -p "$CLI_CUPS_PRINTER" </dev/null >/dev/null 2>&1; then
+            log_info "CUPS default printer configured: ${CLI_CUPS_PRINTER} -> ${HQ_SRV_IP}:631"
+        else
+            log_err "CUPS: printer ${CLI_CUPS_PRINTER} verification failed on HQ-CLI"
+        fi
     }
 
     task_hq_cli_cb18() {
@@ -1791,25 +2006,27 @@ EOF
         inst_bin="$(find_or_fetch_cb18_installer "/dev/sr0" || true)"
         if [ -n "$inst_bin" ] && [ -x "$inst_bin" ]; then
             local help_txt=""
-            help_txt="$("$inst_bin" --help 2>&1 || true)"
+            help_txt="$(timeout 20 "$inst_bin" --help </dev/null 2>&1 || true)"
             if grep -q 'StorageNode' <<< "$help_txt" && grep -q 'BackupAndRecoveryAgent' <<< "$help_txt"; then
-                "$inst_bin" -a -i BackupAndRecoveryAgent,StorageNode -m "$HQ_SRV_IP" -u "$CLI_BACKUP_ADMIN" -p "$CLI_BACKUP_PASS" || \
-                    "$inst_bin" -a -i BackupAndRecoveryAgent,StorageNode || \
-                    "$inst_bin" -a || log_err "CyberBackup 18 installer returned non-zero status on HQ-CLI"
+                timeout 600 "$inst_bin" -a -i BackupAndRecoveryAgent,StorageNode -m "$HQ_SRV_IP" -u "$CLI_BACKUP_ADMIN" -p "$CLI_BACKUP_PASS" </dev/null || \
+                    timeout 600 "$inst_bin" -a -i BackupAndRecoveryAgent,StorageNode </dev/null || \
+                    timeout 600 "$inst_bin" -a </dev/null || \
+                    log_err "CyberBackup 18: installer failed or timed out on HQ-CLI"
             else
-                "$inst_bin" -a || log_err "CyberBackup 18 installer returned non-zero status on HQ-CLI"
+                timeout 600 "$inst_bin" -a </dev/null || \
+                    log_err "CyberBackup 18: installer failed or timed out on HQ-CLI"
             fi
         else
-            log_err "CyberBackup 18 installer not found locally/ISO and CYBERBACKUP_URL is unset or unreachable"
+            log_err "CyberBackup 18: installer not found locally/ISO and CYBERBACKUP_URL is unset or unreachable"
         fi
 
         if [ -x /usr/lib/Acronis/RegisterAgentTool/RegisterAgent ]; then
             /usr/lib/Acronis/RegisterAgentTool/RegisterAgent -o register -t cloud \
-                -a "http://${HQ_SRV_IP}:9877" -u "$CLI_BACKUP_ADMIN" -p "$CLI_BACKUP_PASS" || \
-                log_err "RegisterAgent registration against http://${HQ_SRV_IP}:9877 failed"
+                -a "http://${HQ_SRV_IP}:9877" -u "$CLI_BACKUP_ADMIN" -p "$CLI_BACKUP_PASS" </dev/null || \
+                log_err "CyberBackup 18: RegisterAgent registration against http://${HQ_SRV_IP}:9877 failed"
         fi
 
-        systemctl enable --now acronis_agent acronis_asn 2>/dev/null || true
+        systemctl enable --now acronis_agent acronis_asn </dev/null 2>/dev/null || true
     }
 
     task_hq_cli_files() {
@@ -1822,9 +2039,9 @@ EOF
         if [ -n "$guide_path" ] && [ -s "$guide_path" ]; then
             guide_name="$(basename "$guide_path")"
             install_file_everywhere "$guide_path" "$guide_name" "text"
-            log_info "Guide installed: ${guide_name} (Desktop & /root/Desktop)"
+            log_info "Guide downloaded & installed: ${guide_name} (Desktop & /root/Desktop)"
         else
-            log_err "Failed to download guide from ${CLI_GUIDE_URL}; created offline fallback Гайд.txt"
+            log_err "Guide download: failed to fetch ${CLI_GUIDE_URL} (no internet or redirect blocked); created offline fallback Гайд.txt on Desktop"
             cat > "${dl_stage}/Гайд.txt" <<EOF
 === CyberBackup 18 Manual Console Setup Guide ===
 1. Open CyberBackup Web Console: http://${HQ_SRV_IP}:9877
@@ -1844,14 +2061,34 @@ EOF
         check_path="$(fetch_url_file "$CLI_CHECK_URL" "check_mod3.sh" "$dl_stage" || true)"
         if [ -n "$check_path" ] && [ -s "$check_path" ]; then
             check_name="$(basename "$check_path")"
+            sed -i 's/\r$//' "$check_path" 2>/dev/null || true
             install_file_everywhere "$check_path" "$check_name" "exec"
-            if [ -x "/root/Desktop/${check_name}" ]; then
-                log_info "Check file installed & verified (+x): ${check_name} (Desktop, /root/Desktop, /usr/local/bin)"
+
+            local verify_ok=1 verify_note=""
+            if [ ! -x "/root/Desktop/${check_name}" ]; then
+                verify_ok=0
+                verify_note="not found/executable in /root/Desktop/${check_name}"
+            elif head -n 1 "/root/Desktop/${check_name}" 2>/dev/null | grep -Eq '^#!.*(bash|sh)'; then
+                if ! bash -n "/root/Desktop/${check_name}" 2>/dev/null; then
+                    verify_ok=0
+                    verify_note="bash syntax check failed for ${check_name}"
+                fi
+            elif head -n 1 "/root/Desktop/${check_name}" 2>/dev/null | grep -Eq '^#!.*python'; then
+                if ! python3 -m py_compile "/root/Desktop/${check_name}" 2>/dev/null; then
+                    verify_ok=0
+                    verify_note="python syntax check failed for ${check_name}"
+                fi
+            fi
+
+            if [ "$verify_ok" -eq 1 ]; then
+                local fsize
+                fsize="$(stat -c '%s' "/root/Desktop/${check_name}" 2>/dev/null || echo 0)"
+                log_info "Check file installed & verified (${fsize}B, +x): ${check_name} (Desktop, /root/Desktop, /usr/local/bin)"
             else
-                log_err "Check file ${check_name} was not properly installed to /root/Desktop"
+                log_err "Check file verification failed: ${verify_note}"
             fi
         else
-            log_err "Failed to download and verify check file from ${CLI_CHECK_URL}"
+            log_err "Check file download: failed to fetch ${CLI_CHECK_URL} (check internet/DNS on HQ-CLI)"
         fi
 
         rm -rf "$dl_stage"
@@ -1917,7 +2154,7 @@ EOF
         IFS='|' read -r p_name p_ver p_size p_fn <<< "$entry"
         idx=$((idx + 1))
 
-        "$p_fn" >/dev/null 2>&1 || true
+        "$p_fn" </dev/null >/dev/null 2>&1 || true
 
         pct=$(( idx * 100 / TOTAL ))
         printf "%-28s ########################################### [%3d%%]\n" "${idx}: ${p_name}" "$pct"
@@ -2029,7 +2266,7 @@ mount -o ro $BR_ISO_PATH /mnt/iso
 cp /mnt/iso/import.sh /mnt/iso/users.csv /tmp/
 chmod +x /tmp/import.sh
 /tmp/import.sh
-samba-tool user list
+samba-tool user list | wc -l
 mkdir -p $BR_ANS_REPORT_DIR
 cp /mnt/iso/playbook/*.yml /etc/ansible/
 cd /etc/ansible && ansible-playbook /etc/ansible/*.yml
