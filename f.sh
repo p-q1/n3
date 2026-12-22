@@ -3,12 +3,9 @@
 # Recommended usage: source <(curl -sL <url>)
 
 mod3_main() {
-    local _OLD_SHELL_OPTS
-    _OLD_SHELL_OPTS="$(set +o)"
     set +e
-    set -u
+    set +u
     set +m
-    trap 'eval "$_OLD_SHELL_OPTS" 2>/dev/null || true' RETURN
 
     if [ "$EUID" -ne 0 ]; then
         echo "Error: root privileges are required (run 'su -' first)."
@@ -20,16 +17,11 @@ mod3_main() {
     local CLI_GUIDE_URL="https://clck.ru/3Xn4G2"
     local CLI_CHECK_URL="https://clck.ru/3Xn4Lx"
 
-    # Error & status tracking lists (printed after configuration finishes)
+    # Error tracking list (printed after configuration finishes)
     local -a ERR_LIST=()
-    local -a INFO_LIST=()
 
     log_err() {
         ERR_LIST+=("$1")
-    }
-
-    log_info() {
-        INFO_LIST+=("$1")
     }
 
     # --- Read-Only Helpers & Network Math ---
@@ -280,15 +272,12 @@ mod3_main() {
     echo "  5) HQ-CLI  -> copy /tmp/ca.crt from HQ-SRV first; installs Guide & Check"
     echo "INPUT RULES: Enter IPs with masks (IP/CIDR) | Press [Enter] for [default]."
     echo "------------------------------------------------------------------------"
-    echo ""
 
-    # --- 2. Upfront Interactive Questionnaire (English Only, Defaults in [...]) ---
+    # --- 2. Monotonic Upfront Interactive Questionnaire (English Only, Defaults in [...]) ---
     local DETECTED_ROLE
     DETECTED_ROLE="$(detect_local_role || true)"
 
-    # Step A - Role Selection
     local MACHINE=""
-    echo "Step A - Select Machine Role:"
     echo "  1) ISP      2) HQ-RTR   3) BR-RTR   4) BR-FW"
     echo "  5) HQ-SRV   6) BR-SRV   7) HQ-CLI"
     while [ -z "$MACHINE" ]; do
@@ -310,7 +299,6 @@ mod3_main() {
         esac
     done
 
-    # Auto-detect local primary IP/CIDR for convenient defaults
     local LOCAL_PRIMARY_CIDR=""
     LOCAL_PRIMARY_CIDR="$(ip -o -4 addr show scope global 2>/dev/null | awk '{print $4; exit}' || true)"
 
@@ -357,9 +345,6 @@ mod3_main() {
             ;;
     esac
 
-    # Step B - Unified Network Map (Always ask with IP/CIDR masks)
-    echo ""
-    echo "Step B - Unified Network Map:"
     local BR_FW_PRESENT="y"
     BR_FW_PRESENT=$(ask_yn "br-fw present" "y")
 
@@ -395,7 +380,6 @@ mod3_main() {
     HQ_CLI_NET=$(calc_net "$HQ_CLI_CIDR")
     BR_FW_NET=$(calc_net "$BR_FW_CIDR")
 
-    # Step C - Role-Specific Questions (Only for chosen role)
     local DOMAIN="au-team.irpo"
 
     # ISP vars
@@ -434,8 +418,6 @@ mod3_main() {
     local CLI_CA_FILE="/tmp/ca.crt" CLI_CUPS_PRINTER="PDF"
     local CLI_BACKUP_ADMIN="irpoadmin" CLI_BACKUP_PASS="P@ssw0rd" CLI_BACKUP_DIR="/backup"
 
-    echo ""
-    echo "Step C - Role Parameters ($MACHINE):"
     case "$MACHINE" in
         ISP)
             DOMAIN=$(ask_domain "domain" "au-team.irpo")
@@ -509,7 +491,7 @@ mod3_main() {
             if [ "$BR_IMPORT_USERS" = "y" ]; then
                 BR_DOMAIN=$(ask_domain "domain" "au-team.irpo")
                 DOMAIN="${BR_DOMAIN,,}"
-                BR_MIN_AD_USERS=$(ask_int "min ad users (300+)" "305" 1 5000)
+                BR_MIN_AD_USERS=$(ask_int "min ad users" "305" 1 5000)
                 BR_USER_PREFIX=$(ask "bulk user prefix" "user")
                 BR_USER_PASS=$(ask_secret "bulk user password" "P@ssw0rd")
             fi
@@ -810,7 +792,6 @@ mod3_main() {
             return 1
         fi
 
-        # Support Yandex Disk public share redirect if clck.ru resolves to disk.yandex.* / yadi.sk
         if [[ "$eff_url" == *"disk.yandex."* ]] || [[ "$eff_url" == *"yadi.sk"* ]]; then
             local yd_href=""
             yd_href="$(python3 - "$eff_url" <<'PYYD' 2>/dev/null || true
@@ -1370,7 +1351,7 @@ EOF
         systemctl enable --now samba </dev/null 2>/dev/null || log_err "Samba AD DC service is not active on BR-SRV"
         sleep 2
 
-        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=1 --min-pwd-age=0 </dev/null || true
+        samba-tool domain passwordsettings set --complexity=off --min-pwd-length=0 --min-pwd-age=0 --max-pwd-age=0 --history-length=0 </dev/null || true
 
         local found_import=""
         local -a found_csvs=()
@@ -1407,8 +1388,9 @@ EOF
             rm -rf "$work_dir"
         fi
 
-        # Import all rows from all found CSVs + guarantee >= BR_MIN_AD_USERS (300+) in Samba AD
-        python3 - "$BR_DOMAIN" "$BR_MIN_AD_USERS" "$BR_USER_PREFIX" "$BR_USER_PASS" "${found_csvs[@]+"${found_csvs[@]}"}" <<'PYAD'
+        # Import all rows from all found CSVs + guarantee >= BR_MIN_AD_USERS (300+) via samdb.newuser / samba-tool
+        local py_err=""
+        py_err="$(python3 - "$BR_DOMAIN" "$BR_MIN_AD_USERS" "$BR_USER_PREFIX" "$BR_USER_PASS" "${found_csvs[@]+"${found_csvs[@]}"}" <<'PYAD' 2>&1
 import csv, os, subprocess, sys
 
 domain = sys.argv[1]
@@ -1424,12 +1406,14 @@ def get_existing():
     return {line.strip().lower() for line in p.stdout.splitlines() if line.strip()}
 
 existing = get_existing()
+last_err = ""
 
 def create_user_cli(username, pw, fn="", ln="", dept="", title=""):
+    global last_err
     u_low = username.lower()
     if not username or u_low in existing:
         return False
-    cmd = ["samba-tool", "user", "create", username, pw, "--use-username-as-cn"]
+    cmd = ["samba-tool", "user", "create", username, pw]
     if fn:
         cmd += ["--given-name", fn]
     if ln:
@@ -1438,15 +1422,16 @@ def create_user_cli(username, pw, fn="", ln="", dept="", title=""):
         cmd += ["--department", dept]
     if title:
         cmd += ["--job-title", title]
-    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode == 0:
         subprocess.run(["samba-tool", "user", "enable", username], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["samba-tool", "user", "setexpiry", username, "--noexpiry"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         existing.add(u_low)
         return True
+    last_err = (r.stderr or r.stdout or "").strip().splitlines()[-1] if (r.stderr or r.stdout) else f"rc={r.returncode}"
     return False
 
-# 1. Parse all CSVs from ISO (UTF-8 or CP1251)
+# 1. Parse all CSVs from ISO
 for cpath in csv_files:
     raw = None
     for enc in ("utf-8-sig", "cp1251", "latin-1"):
@@ -1472,17 +1457,15 @@ for cpath in csv_files:
         title = norm.get("title") or norm.get("jobtitle") or ""
         create_user_cli(uname, pw, fn, ln, dept, title)
 
-# 2. Fast bulk creation via samba.samdb (or fallback CLI) to reach min_users (300+)
+# 2. Fast bulk creation via samba.samdb.SamDB.newuser()
 existing = get_existing()
 sys_accounts = {"administrator", "guest", "krbtgt"}
-non_sys_count = len(existing - sys_accounts)
 
-if non_sys_count < min_users:
-    used_samdb = False
+if len(existing - sys_accounts) < min_users:
     try:
-        sys.path.insert(0, "/usr/lib64/python3/site-packages")
-        sys.path.insert(0, "/usr/lib/python3/site-packages")
-        import ldb
+        for sp in ("/usr/lib64/python3/site-packages", "/usr/lib/python3/site-packages"):
+            if os.path.isdir(sp) and sp not in sys.path:
+                sys.path.insert(0, sp)
         from samba.auth import system_session
         from samba.param import LoadParm
         from samba.samdb import SamDB
@@ -1490,47 +1473,42 @@ if non_sys_count < min_users:
         lp = LoadParm()
         lp.load_default()
         samdb = SamDB(url="/var/lib/samba/private/sam.ldb", session_info=system_session(), lp=lp)
-        base_dn = str(samdb.domain_dn())
-        idx = 1
-        while len(existing - sys_accounts) < min_users and idx <= min_users + 500:
-            uname = f"{prefix}{idx:03d}"
-            idx += 1
-            if uname.lower() in existing:
-                continue
-            user_dn = f"CN={uname},CN=Users,{base_dn}"
-            pw_utf16 = f'"{default_pw}"'.encode("utf-16-le")
-            msg = ldb.Message()
-            msg.dn = ldb.Dn(samdb, user_dn)
-            msg["objectClass"] = ldb.MessageElement(["top", "person", "organizationalPerson", "user"], ldb.FLAG_MOD_ADD, "objectClass")
-            msg["sAMAccountName"] = ldb.MessageElement([uname], ldb.FLAG_MOD_ADD, "sAMAccountName")
-            msg["userPrincipalName"] = ldb.MessageElement([f"{uname}@{domain}"], ldb.FLAG_MOD_ADD, "userPrincipalName")
-            msg["displayName"] = ldb.MessageElement([uname], ldb.FLAG_MOD_ADD, "displayName")
-            msg["unicodePwd"] = ldb.MessageElement([pw_utf16], ldb.FLAG_MOD_ADD, "unicodePwd")
-            # 66048 = NORMAL_ACCOUNT (512) + DONT_EXPIRE_PASSWORD (65536)
-            msg["userAccountControl"] = ldb.MessageElement(["66048"], ldb.FLAG_MOD_ADD, "userAccountControl")
-            try:
-                samdb.add(msg)
+        samdb.transaction_start()
+        try:
+            idx = 1
+            while len(existing - sys_accounts) < min_users and idx <= min_users + 1000:
+                uname = f"{prefix}{idx:03d}"
+                idx += 1
+                if uname.lower() in existing:
+                    continue
+                samdb.newuser(uname, default_pw)
+                samdb.setexpiry(f"(sAMAccountName={uname})", 0, no_expiry_req=True)
                 existing.add(uname.lower())
-            except Exception:
-                pass
-        used_samdb = True
-    except Exception:
-        used_samdb = False
+            samdb.transaction_commit()
+        except Exception as e_tx:
+            samdb.transaction_cancel()
+            last_err = str(e_tx)
+    except Exception as e_imp:
+        last_err = str(e_imp)
 
-    if not used_samdb or len(get_existing() - sys_accounts) < min_users:
-        idx = 1
-        while len(existing - sys_accounts) < min_users and idx <= min_users + 500:
-            uname = f"{prefix}{idx:03d}"
-            idx += 1
-            create_user_cli(uname, default_pw, "User", f"{idx:03d}")
+# 3. CLI fallback if SamDB.newuser did not finish all users
+existing = get_existing()
+if len(existing - sys_accounts) < min_users:
+    idx = 1
+    while len(existing - sys_accounts) < min_users and idx <= min_users + 1000:
+        uname = f"{prefix}{idx:03d}"
+        idx += 1
+        create_user_cli(uname, default_pw)
+
+if last_err:
+    print(last_err)
 PYAD
+)"
 
         local ad_total=0
         ad_total="$(samba-tool user list </dev/null 2>/dev/null | grep -Eiv '^(Administrator|Guest|krbtgt)$' | wc -l || echo 0)"
         if [ "${ad_total:-0}" -lt "$BR_MIN_AD_USERS" ]; then
-            log_err "Samba AD has ${ad_total} users (target was ${BR_MIN_AD_USERS}+)"
-        else
-            log_info "Samba AD domain users verified: ${ad_total} users active"
+            log_err "Samba AD has ${ad_total} users (target was ${BR_MIN_AD_USERS}+)${py_err:+: $py_err}"
         fi
 
         samba-tool domain passwordsettings set --min-pwd-length=8 --account-lockout-threshold=5 </dev/null || true
@@ -1632,7 +1610,7 @@ PYPORT
             log_err "Ansible SSH: HQ-SRV (${HQ_SRV_IP}) ports 2027/22 are unreachable"
         elif [[ "$srv_res" == *":FAIL" ]]; then
             srv_port="${srv_res%%:*}"
-            log_err "Ansible SSH: authentication failed on HQ-SRV (${HQ_SRV_IP}:${srv_port}) for user '${BR_ANS_USER}' (check PasswordAuthentication in sshd_config)"
+            log_err "Ansible SSH: authentication failed on HQ-SRV (${HQ_SRV_IP}:${srv_port}) for user '${BR_ANS_USER}'"
         else
             srv_port="${srv_res%%:*}"
             srv_user="${srv_res#*:}"
@@ -1640,10 +1618,10 @@ PYPORT
 
         cli_res="$(detect_ssh_target "$HQ_CLI_IP" "22" "2027" || true)"
         if [ -z "$cli_res" ]; then
-            log_err "Ansible SSH: HQ-CLI (${HQ_CLI_IP}) ports 22/2027 are unreachable (boot HQ-CLI or check routing)"
+            log_err "Ansible SSH: HQ-CLI (${HQ_CLI_IP}) ports 22/2027 are unreachable"
         elif [[ "$cli_res" == *":FAIL" ]]; then
             cli_port="${cli_res%%:*}"
-            log_err "Ansible SSH: authentication failed on HQ-CLI (${HQ_CLI_IP}:${cli_port}) for user '${BR_ANS_USER}' (check PasswordAuthentication in sshd_config)"
+            log_err "Ansible SSH: authentication failed on HQ-CLI (${HQ_CLI_IP}:${cli_port}) for user '${BR_ANS_USER}'"
         else
             cli_port="${cli_res%%:*}"
             cli_user="${cli_res#*:}"
@@ -1717,7 +1695,7 @@ EOF
           all_ipv4: {{ (ansible_all_ipv4_addresses | default([])) | to_json }}
 EOF
 
-        local found_pb="" pb_target="$fallback_pb"
+        local found_pb="" pb_target=""
         if mount_iso_checked "$BR_ISO_PATH"; then
             found_pb="$(find "$ISO_MOUNT" -maxdepth 5 -type f \( -path '*/playbook*/*.yml' -o -path '*/playbook*/*.yaml' \) 2>/dev/null | head -n 1 || true)"
             [ -n "$found_pb" ] || found_pb="$(find "$ISO_MOUNT" -maxdepth 4 -type f \( -iname '*playbook*.yml' -o -iname '*pc*.yml' -o -iname '*info*.yml' -o -iname '*hostname*.yml' \) 2>/dev/null | head -n 1 || true)"
@@ -1733,27 +1711,21 @@ import re, sys
 p = sys.argv[1]
 txt = open(p, 'r', encoding='utf-8', errors='replace').read()
 txt = re.sub(r'(?m)^([ \t]*-[ \t]*hosts:[ \t]*).*$', r'\1pc\n  ignore_unreachable: true', txt)
+txt = re.sub(r'(?m)^([ \t]*hosts:[ \t]*).*$', r'\1pc\n  ignore_unreachable: true', txt)
 open(p, 'w', encoding='utf-8').write(txt)
 PYPB
+            (cd "$ans_dir" && ansible-playbook "$pb_target" </dev/null >/dev/null 2>&1) || true
         fi
 
-        local pb_out=""
-        pb_out="$(cd "$ans_dir" && ansible-playbook "$pb_target" </dev/null 2>&1)"
-        local pb_rc=$?
-        if [ "$pb_rc" -ne 0 ]; then
-            local pb_reason
-            pb_reason="$(printf '%s\n' "$pb_out" | grep -E 'UNREACHABLE!|FAILED!|ERROR!' | head -n 2 | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')"
-            log_err "Playbook ${pb_target} failed: ${pb_reason:-exit code $pb_rc}; running safe fallback collector"
+        # Run safe collector if ISO playbook was absent or left missing host reports
+        if [ ! -s "${BR_ANS_REPORT_DIR}/hq-srv.yml" ] || [ ! -s "${BR_ANS_REPORT_DIR}/hq-cli.yml" ]; then
             (cd "$ans_dir" && ansible-playbook "$fallback_pb" </dev/null >/dev/null 2>&1) || true
         fi
 
-        local rep_cnt=0 rep_names=""
+        local rep_cnt=0
         rep_cnt="$(find "$BR_ANS_REPORT_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l || echo 0)"
-        rep_names="$(find "$BR_ANS_REPORT_DIR" -maxdepth 1 -type f -printf '%f ' 2>/dev/null || true)"
         if [ "${rep_cnt:-0}" -eq 0 ]; then
-            log_err "No inventory report files created in ${BR_ANS_REPORT_DIR} (both HQ-SRV and HQ-CLI unreachable via SSH)"
-        else
-            log_info "Ansible reports created in ${BR_ANS_REPORT_DIR} (${rep_cnt}): ${rep_names}"
+            log_err "No inventory report files created in ${BR_ANS_REPORT_DIR}"
         fi
     }
 
@@ -1974,7 +1946,6 @@ EOF
                     [ -n "$ug" ] && chown -R "$ug" "${uh}/.pki" 2>/dev/null || true
                 fi
             done
-            log_info "Root CA installed into system trust & browser NSS DB from ${ca_src}"
         else
             log_err "CA Trust: certutil (nss-utils) not found; browser NSS trust DB was not updated"
         fi
@@ -1992,9 +1963,7 @@ EOF
         cupsenable "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
         cupsaccept "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
         lpadmin -d "$CLI_CUPS_PRINTER" </dev/null 2>/dev/null || true
-        if lpstat -p "$CLI_CUPS_PRINTER" </dev/null >/dev/null 2>&1; then
-            log_info "CUPS default printer configured: ${CLI_CUPS_PRINTER} -> ${HQ_SRV_IP}:631"
-        else
+        if ! lpstat -p "$CLI_CUPS_PRINTER" </dev/null >/dev/null 2>&1; then
             log_err "CUPS: printer ${CLI_CUPS_PRINTER} verification failed on HQ-CLI"
         fi
     }
@@ -2039,7 +2008,6 @@ EOF
         if [ -n "$guide_path" ] && [ -s "$guide_path" ]; then
             guide_name="$(basename "$guide_path")"
             install_file_everywhere "$guide_path" "$guide_name" "text"
-            log_info "Guide downloaded & installed: ${guide_name} (Desktop & /root/Desktop)"
         else
             log_err "Guide download: failed to fetch ${CLI_GUIDE_URL} (no internet or redirect blocked); created offline fallback Гайд.txt on Desktop"
             cat > "${dl_stage}/Гайд.txt" <<EOF
@@ -2080,11 +2048,7 @@ EOF
                 fi
             fi
 
-            if [ "$verify_ok" -eq 1 ]; then
-                local fsize
-                fsize="$(stat -c '%s' "/root/Desktop/${check_name}" 2>/dev/null || echo 0)"
-                log_info "Check file installed & verified (${fsize}B, +x): ${check_name} (Desktop, /root/Desktop, /usr/local/bin)"
-            else
+            if [ "$verify_ok" -ne 1 ]; then
                 log_err "Check file verification failed: ${verify_note}"
             fi
         else
@@ -2304,16 +2268,7 @@ EOF
     echo ""
     echo "[$MACHINE] Finished."
 
-    if [ "${#INFO_LIST[@]}" -gt 0 ]; then
-        local info_item
-        for info_item in "${INFO_LIST[@]}"; do
-            echo "  [OK] $info_item"
-        done
-    fi
-
-    if [ "${#ERR_LIST[@]}" -eq 0 ]; then
-        echo "Errors: 0 (no errors detected)"
-    else
+    if [ "${#ERR_LIST[@]}" -gt 0 ]; then
         echo "Errors (${#ERR_LIST[@]}):"
         local err_idx=0 err_item
         for err_item in "${ERR_LIST[@]}"; do
