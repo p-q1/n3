@@ -354,6 +354,145 @@ mod3_main() {
         return 0
     }
 
+    # Resolve valid component IDs directly from CyberBackup binary's --components-list
+    resolve_cyberbackup_components() {
+        local bin_path="$1" role_mode="$2"
+        local raw_list=""
+        raw_list="$("$bin_path" --components-list </dev/null 2>&1 || true)"
+
+        python3 - "$role_mode" "$raw_list" <<'PYCOMP'
+import re, sys
+
+role = sys.argv[1]
+raw = sys.argv[2]
+
+# Extract component identifier tokens from --components-list output
+tokens = []
+seen = set()
+for line in raw.splitlines():
+    s = line.strip()
+    if not s or s.startswith(('Инициализация', 'Initializing', 'Usage', 'Использование', 'Available', 'Доступные', '-')):
+        continue
+    m = re.match(r'^([A-Za-z][A-Za-z0-9_.-]{2,64})\b', s)
+    if m:
+        cid = m.group(1)
+        if cid.lower() not in seen:
+            seen.add(cid.lower())
+            tokens.append(cid)
+
+def pick_best(preferred_exact, substrs):
+    for p in preferred_exact:
+        for t in tokens:
+            if t.lower() == p.lower():
+                return t
+    for sub in substrs:
+        for t in tokens:
+            if sub in t.lower():
+                return t
+    return ''
+
+chosen = []
+if role == 'HQ-SRV':
+    mgmt = pick_best(
+        ['ManagementConsole', 'ManagementServer', 'CyberBackupManagementServer', 'BackupManagementServer'],
+        ['management', 'console', 'ams']
+    )
+    agent = pick_best(
+        ['BackupAndRecoveryAgent', 'AgentForLinux', 'CyberBackupAgent'],
+        ['agent']
+    )
+    if mgmt:
+        chosen.append(mgmt)
+    if agent and agent not in chosen:
+        chosen.append(agent)
+elif role == 'HQ-CLI':
+    agent = pick_best(
+        ['BackupAndRecoveryAgent', 'AgentForLinux', 'CyberBackupAgent'],
+        ['agent']
+    )
+    storage = pick_best(
+        ['StorageNode', 'BackupStorageNode', 'CyberBackupStorageNode'],
+        ['storage']
+    )
+    if agent:
+        chosen.append(agent)
+    if storage and storage not in chosen:
+        chosen.append(storage)
+
+print(','.join(tokens))
+print(','.join(chosen))
+PYCOMP
+    }
+
+    # Detect ONLY the current session's primary desktop/login user (never loop over all /home/*)
+    detect_current_session_user() {
+        local cand="" uid_val=""
+
+        # 1. Explicit sudo caller
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id "$SUDO_USER" >/dev/null 2>&1; then
+            echo "$SUDO_USER"
+            return 0
+        fi
+
+        # 2. Active graphical/login session via loginctl (X11/Wayland or active user session)
+        if command -v loginctl >/dev/null 2>&1; then
+            local sid s_user s_type s_state
+            while read -r sid _ s_user _; do
+                [ -n "$sid" ] && [ -n "$s_user" ] && [ "$s_user" != "root" ] || continue
+                s_type="$(loginctl show-session "$sid" -p Type --value 2>/dev/null || true)"
+                s_state="$(loginctl show-session "$sid" -p State --value 2>/dev/null || true)"
+                if [[ "$s_type" =~ ^(x11|wayland)$ ]] && [[ "$s_state" =~ ^(active|online)$ ]]; then
+                    id "$s_user" >/dev/null 2>&1 && { echo "$s_user"; return 0; }
+                fi
+            done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+        fi
+
+        # 3. Active desktop environment process owner
+        cand="$(ps -eo user=,comm= 2>/dev/null | awk '$1 != "root" && $2 ~ /^(xfce4-session|mate-session|gnome-session|cinnamon-session|startplasma|lxqt-session|xfdesktop|marco|plasmashell|gnome-shell)$/ {print $1; exit}' || true)"
+        if [ -n "$cand" ] && id "$cand" >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+
+        # 4. Logged-in TTY/display user from who/logname
+        cand="$(logname 2>/dev/null || true)"
+        if [ -n "$cand" ] && [ "$cand" != "root" ] && id "$cand" >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+        cand="$(who 2>/dev/null | awk '$1 != "root" && $1 != "" {print $1; exit}' || true)"
+        if [ -n "$cand" ] && id "$cand" >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+
+        # 5. Primary workstation account matching hostname (e.g. hq-cli) if present
+        local host_u
+        host_u="$(hostname -s 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+        if [ -n "$host_u" ] && [ "$host_u" != "root" ] && [ -d "/home/${host_u}" ] && id "$host_u" >/dev/null 2>&1; then
+            echo "$host_u"
+            return 0
+        fi
+
+        # 6. First regular desktop user (UID >= 1000, excluding service/admin accounts)
+        local uh uname
+        for uh in /home/*; do
+            [ -d "$uh" ] || continue
+            uname="$(basename "$uh")"
+            case "$uname" in
+                sshuser|irpoadmin|net_admin|ansible|postgres|nobody) continue ;;
+            esac
+            uid_val="$(id -u "$uname" 2>/dev/null || echo 0)"
+            if [ "${uid_val:-0}" -ge 1000 ]; then
+                echo "$uname"
+                return 0
+            fi
+        done
+
+        echo "root"
+        return 0
+    }
+
     tcp_port_open() {
         local host="$1" port="$2"
         [ -n "$host" ] && validate_port "$port" || return 1
@@ -1149,7 +1288,7 @@ mod3_main() {
             echo "TASK 3.5: atop interval=${HQ_ATOP_INTERVAL}s"
             echo "TASK 3.6: CUPS printer=${HQ_CUPS_PRINTER} (shared)"
             echo "TASK 3.8: fail2ban sshd port=${HQ_F2B_SSH_PORT}, maxretry=${HQ_F2B_MAXRETRY}, bantime=${HQ_F2B_BANTIME}s"
-            echo "TASK 3.9: CyberBackup Server+Agent (auto ISO/disk -> default URL) org=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN}"
+            echo "TASK 3.9: CyberBackup Management+Agent (auto component detection, port 9877) org=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN}"
             echo "SSH:      ${HQ_SRV_SSH_USER}:${HQ_SRV_SSH_PORT}"
             ;;
         BR-SRV)
@@ -1162,7 +1301,7 @@ mod3_main() {
             echo "TASK 3.1: Verify imported AD users login"
             echo "TASK 3.4: Install HQ-SRV CA cert into system trust & Yandex Browser, verify HTTPS sites"
             echo "TASK 3.6: Connect ${CLI_CUPS_PRINTER} from ${HQ_SRV_IP}:631 as default printer"
-            echo "TASK 3.9: CyberBackup Agent+StorageNode, admin=${CLI_BKP_ADMIN}, dir=${CLI_BKP_DIR}, download Гайд.txt"
+            echo "TASK 3.9: CyberBackup Agent (auto component detection), admin=${CLI_BKP_ADMIN}, dir=${CLI_BKP_DIR}, Гайд.txt for current user"
             echo "SSH:      ${CLI_SSH_USER}:${CLI_SSH_PORT}"
             ;;
     esac
@@ -1579,9 +1718,9 @@ EOF
         web_src="$(dirname "$idx_f")"
         mkdir -p "$web_root"
         command rm -f "${web_root}/index.html"
-        find "$web_src" -maxdepth 1 -type f ! -iname '*.sq*' -exec cp -f {} "${web_root}/" \;
-        cp -f "$idx_f" "${web_root}/index.php"
-        [ -n "$logo_f" ] && cp -f "$logo_f" "${web_root}/logo.png"
+        find "$web_src" -maxdepth 1 -type f ! -iname '*.sq*' -exec command cp -f {} "${web_root}/" \;
+        command cp -f "$idx_f" "${web_root}/index.php"
+        [ -n "$logo_f" ] && command cp -f "$logo_f" "${web_root}/logo.png"
 
         if [ "$HQ_DB_TYPE" = "postgres" ]; then
             install_alt_postgres_pkgs_silent
@@ -1829,10 +1968,10 @@ EOF
         chmod 644 "${ca_root}/certs/"*.crt
 
         mkdir -p /etc/pki/ca-trust/source/anchors
-        cp -f "${ca_root}/certs/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        command cp -f "${ca_root}/certs/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
         update-ca-trust >/dev/null 2>&1 || true
         if [ -d /raid/nfs ]; then
-            cp -f "${ca_root}/certs/ca.crt" /raid/nfs/ca.crt
+            command cp -f "${ca_root}/certs/ca.crt" /raid/nfs/ca.crt
             chmod 644 /raid/nfs/ca.crt
         fi
 
@@ -1858,7 +1997,7 @@ LOGINTERVAL=${HQ_ATOP_INTERVAL}
 LOGGENERATIONS=28
 LOGPATH=/var/log/atop
 EOF
-        cp -f /etc/sysconfig/atop /etc/default/atop
+        command cp -f /etc/sysconfig/atop /etc/default/atop
         if [ -f /usr/share/atop/atop.daily ]; then
             sed -i -E "s/^(LOG)?INTERVAL=[0-9]+/\1INTERVAL=${HQ_ATOP_INTERVAL}/" /usr/share/atop/atop.daily 2>/dev/null || true
         fi
@@ -2016,7 +2155,8 @@ EOF
         return 0
     }
 
-    # Task 3.9 (HQ-SRV side): OS Prerequisites + CyberBackup Server+Agent Install + irpoadmin + /etc/security/acronisagent.conf
+    # Task 3.9 (HQ-SRV side): OS Prerequisites + CyberBackup Server+Agent Install (Auto Component Discovery) + Web Console Port 9877
+    local HQ_CB_WEB_UP="n"
     run_hq_srv_cyberbackup_stage() {
         echo ""
         echo "=========================================================================="
@@ -2085,7 +2225,7 @@ EOF
         fi
 
         if [ -n "$cb_bin" ] && [ -s "$cb_bin" ]; then
-            echo "[3.9.4] Installing CyberBackup Server + Agent on HQ-SRV..."
+            echo "[3.9.4] Installing CyberBackup Management Server + Agent on HQ-SRV..."
             fast_apt_install gcc make perl tar gzip policycoreutils || true
             if [[ "${cb_bin,,}" == *.rpm ]]; then
                 echo "        Running rpm -Uvh --nodeps $cb_bin ..."
@@ -2097,16 +2237,78 @@ EOF
                 fi
             else
                 chmod +x "$cb_bin" 2>/dev/null || true
-                echo "        Running $cb_bin --auto --id=ManagementServer,AgentForLinux ..."
-                if "$cb_bin" --auto --id=ManagementServer,AgentForLinux </dev/null; then
-                    cb_installed="y"
-                    echo "        [OK] CyberBackup Server + Agent installed."
-                else
-                    echo "        [WARN] Installer returned non-zero exit code."
+                local comp_info avail_comps resolved_ids
+                comp_info="$(resolve_cyberbackup_components "$cb_bin" "HQ-SRV")"
+                avail_comps="$(sed -n '1p' <<< "$comp_info")"
+                resolved_ids="$(sed -n '2p' <<< "$comp_info")"
+                [ -n "$avail_comps" ] && echo "        Detected installer components: ${avail_comps}"
+
+                if [ -n "$resolved_ids" ]; then
+                    echo "        Running $cb_bin --auto --id=${resolved_ids} ..."
+                    if "$cb_bin" --auto --id="$resolved_ids" </dev/null; then
+                        cb_installed="y"
+                    fi
+                fi
+
+                if [ "$cb_installed" != "y" ]; then
+                    local cand_ids
+                    for cand_ids in \
+                        "ManagementConsole,BackupAndRecoveryAgent" \
+                        "CyberBackupManagementServer,BackupAndRecoveryAgent" \
+                        "BackupManagementServer,BackupAndRecoveryAgent" \
+                        "ManagementConsole" \
+                        "ManagementServer,AgentForLinux"; do
+                        [ "$cand_ids" = "$resolved_ids" ] && continue
+                        echo "        Retrying with --auto --id=${cand_ids} ..."
+                        if "$cb_bin" --auto --id="$cand_ids" </dev/null; then
+                            cb_installed="y"
+                            break
+                        fi
+                    done
+                fi
+
+                if [ "$cb_installed" != "y" ]; then
+                    echo "        Retrying default unattended install (--auto) ..."
+                    if "$cb_bin" --auto </dev/null; then
+                        cb_installed="y"
+                    fi
                 fi
             fi
+
             getent group acronis >/dev/null 2>&1 && usermod -aG acronis "$HQ_BKP_ADMIN" >/dev/null 2>&1 || true
-            timeout 15 systemctl enable --now acronis_ams acronis_mms >/dev/null 2>&1 || true
+
+            # Enable & start all Acronis / CyberBackup services
+            local svc_unit
+            while read -r svc_unit; do
+                [ -n "$svc_unit" ] || continue
+                timeout 15 systemctl enable --now "$svc_unit" >/dev/null 2>&1 || true
+                timeout 15 systemctl restart "$svc_unit" >/dev/null 2>&1 || true
+            done < <(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -iE '^(acronis|cyberbackup|cyberprotect)' || true)
+
+            # Ensure firewall allows Management Web Console port 9877 & 7780
+            if command -v iptables >/dev/null 2>&1; then
+                iptables -C INPUT -p tcp --dport 9877 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 9877 -j ACCEPT 2>/dev/null || true
+                iptables -C INPUT -p tcp --dport 7780 -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport 7780 -j ACCEPT 2>/dev/null || true
+                [ -d /etc/sysconfig ] && iptables-save > /etc/sysconfig/iptables 2>/dev/null || true
+            fi
+
+            # Wait up to 20s for web management console port 9877 to start listening
+            local w_port=0
+            while [ "$w_port" -lt 20 ]; do
+                if tcp_port_open "127.0.0.1" "9877"; then
+                    HQ_CB_WEB_UP="y"
+                    cb_installed="y"
+                    break
+                fi
+                sleep 1
+                w_port=$((w_port + 1))
+            done
+
+            if [ "$HQ_CB_WEB_UP" = "y" ]; then
+                echo "        [OK] CyberBackup Web Console is UP on http://${HQ_SRV_IP}:9877 (http://hq-srv.${DOMAIN}:9877)"
+            else
+                echo "        [WARN] Port 9877 is not listening yet; check 'systemctl status acronis_ams'."
+            fi
         else
             echo "[3.9.4] [WARN] CyberBackup binary unavailable; OS prerequisites & ${HQ_BKP_ADMIN} are prepared."
         fi
@@ -2115,6 +2317,7 @@ EOF
         pw_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$HQ_BKP_PASS")"
         cat > "${bkp_root}/management.conf" <<EOF
 CYBER_BACKUP_INSTALLED=${cb_installed}
+CYBER_BACKUP_WEB_9877=${HQ_CB_WEB_UP}
 ORGANIZATION_UNIT=${HQ_BKP_UNIT}
 ADMIN_USER=${HQ_BKP_ADMIN}
 ADMIN_PASSWORD_SHA256=${pw_hash}
@@ -2124,7 +2327,7 @@ BACKUP_SOURCE=/etc
 EOF
         chmod 600 "${bkp_root}/management.conf"
         echo "        [OK] Saved management metadata -> ${bkp_root}/management.conf"
-        echo "        [NEXT] Open http://${HQ_SRV_IP}:9877 (login: ${HQ_BKP_ADMIN}) to complete org '${HQ_BKP_UNIT}', /backup storage & /etc plan."
+        echo "        [NEXT] Open http://hq-srv.${DOMAIN}:9877 (login: ${HQ_BKP_ADMIN}) to complete org '${HQ_BKP_UNIT}', /backup storage & /etc plan."
         echo "=========================================================================="
         return 0
     }
@@ -2185,7 +2388,7 @@ EOF
 
         chmod 600 "${ssl_dir}/"*.key
         chmod 644 "${ssl_dir}/"*.crt
-        cp -f "${ssl_dir}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
+        command cp -f "${ssl_dir}/ca.crt" /etc/pki/ca-trust/source/anchors/au-team-ca.crt
         update-ca-trust >/dev/null 2>&1 || true
 
         if command -v htpasswd >/dev/null 2>&1; then
@@ -2305,8 +2508,8 @@ EOF
         comp_f="$(timeout 6 find "$add_dir" -maxdepth 6 -type f \( -iname 'compose.y*' -o -iname 'docker-compose.y*' \) 2>/dev/null | head -n 1 || true)"
         [ -n "$comp_f" ] || { set_task_err "compose.yaml not found in $add_dir"; return 1; }
 
-        cp -a "$(dirname "$comp_f")/." /root/testapp/ 2>/dev/null || true
-        cp -f "$comp_f" /root/testapp/compose.yaml
+        command cp -a "$(dirname "$comp_f")/." /root/testapp/ 2>/dev/null || true
+        command cp -f "$comp_f" /root/testapp/compose.yaml
         sed -i -E "s/([\"']?)[0-9]{2,5}:([0-9]{2,5}[\"']?)/\1${BR_DOCKER_PORT}:\2/g" /root/testapp/compose.yaml
 
         (cd /root/testapp && timeout 30 docker compose -f compose.yaml -p testapp up -d --force-recreate) </dev/null >/dev/null 2>&1 || {
@@ -2375,12 +2578,9 @@ SHIMP
     }
 
     # Task 3.1: Strict Check-Before-Fallback for Samba AD DC users import
-    # 1) If import.sh / users.csv exists on Additional.iso -> run original import.sh & finish remaining rows from users.csv (NO fallback!).
-    # 2) If import.sh & users.csv are NOT found on Additional.iso -> generate 320-user fallback dataset and import into Samba AD DC.
     task_br_srv_import_users() {
         [ "$BR_IMPORT_USERS" = "y" ] || return 0
 
-        # Ensure Samba AD DC is initialized if running Module 3 standalone
         if [ ! -f /var/lib/samba/private/sam.ldb ]; then
             local dc_short
             dc_short="$(hostname -s 2>/dev/null || echo "br-srv")"
@@ -2397,7 +2597,7 @@ SHIMP
                 set_task_err "samba-tool domain provision failed"
                 return 1
             }
-            cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
+            command cp -f /var/lib/samba/private/krb5.conf /etc/krb5.conf
         fi
 
         if ! systemctl is-active --quiet samba 2>/dev/null; then
@@ -2424,7 +2624,6 @@ SHIMP
         mkdir -p "$work_imp"
 
         if [ -n "$imp_sh" ] || [ -n "$usr_csv" ]; then
-            # Check-Before-Fallback: ISO import found -> do NOT touch fallback!
             IMPORT_SOURCE_MODE="iso"
             [ -n "$usr_csv" ] && sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$usr_csv" > "${work_imp}/users.csv"
             if [ -n "$imp_sh" ]; then
@@ -2445,12 +2644,10 @@ SHIMP
                 ) || true
             fi
         else
-            # Fallback: neither import.sh nor users.csv found on Additional.iso -> prepare 320 users
             IMPORT_SOURCE_MODE="fallback"
             prepare_samba_fallback_dataset "$work_imp"
         fi
 
-        # Fast batch verification & creation of any remaining rows in users.csv (O(1) existing-user set lookup)
         if [ -s "${work_imp}/users.csv" ]; then
             IMPORTED_USERS_COUNT="$(timeout 240 python3 - "${work_imp}/users.csv" <<'PYCSV'
 import csv, re, subprocess, sys
@@ -2609,7 +2806,6 @@ print(count)
 PYCSV
 )" || IMPORTED_USERS_COUNT=0
         else
-            # import.sh without users.csv: count non-system AD users created by import.sh
             IMPORTED_USERS_COUNT="$(timeout 15 python3 - <<'PYCNT'
 import subprocess
 try:
@@ -2698,18 +2894,16 @@ ansible_python_interpreter=/usr/bin/python3
 ansible_ssh_private_key_file=${ans_key}
 EOF
 
-        # Strict Check-Before-Fallback: check Additional.iso playbook/ first
         local iso_pb="" target_pb=""
         if [ -n "$add_dir" ]; then
             iso_pb="$(timeout 6 find "$add_dir" -maxdepth 4 -path '*playbook*' -type f \( -iname '*.yml' -o -iname '*.yaml' \) 2>/dev/null | head -n 1 || true)"
         fi
         if [ -n "$iso_pb" ] && [ -f "$iso_pb" ]; then
             target_pb="${ans_dir}/$(basename "$iso_pb")"
-            cp -f "$iso_pb" "$target_pb"
+            command cp -f "$iso_pb" "$target_pb"
             (cd "$ans_dir" && timeout 30 ansible-playbook "$target_pb") </dev/null >/dev/null 2>&1 || true
         fi
 
-        # Fallback only if ISO playbook was missing or did not populate PC-INFO/*.yml
         if [ -z "$(find "$pcinfo_dir" -maxdepth 1 -type f -name '*.yml' 2>/dev/null | head -n 1)" ]; then
             [ -n "$target_pb" ] || target_pb="${ans_dir}/pc_info.yml"
             cat > "$target_pb" <<YAML
@@ -2748,7 +2942,7 @@ YAML
         return 0
     }
 
-    # --- HQ-CLI Tasks (Task 3.1 Users Login Check, Task 3.4 CA Trust + HTTPS Check, Task 3.6 CUPS Client, Task 3.9 Storage Node + Guide) ---
+    # --- HQ-CLI Tasks (Task 3.1 Users Login Check, Task 3.4 CA Trust + HTTPS Check, Task 3.6 CUPS Client, Task 3.9 Agent + Guide) ---
     task_hq_cli_ca_https() {
         ensure_local_ssh_ready "$CLI_SSH_USER" "$CLI_SSH_PORT" "$CLI_SSH_PASS" "y" || return 1
         fast_apt_install ca-certificates nss-utils curl openssh-clients sshpass
@@ -2759,12 +2953,15 @@ YAML
         if ! getent ahostsv4 "docker.${DOMAIN}" >/dev/null 2>&1; then
             grep -q "docker.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${ISP_IP} docker.${DOMAIN}" >> /etc/hosts
         fi
+        if ! getent ahostsv4 "hq-srv.${DOMAIN}" >/dev/null 2>&1; then
+            grep -q "hq-srv.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${HQ_SRV_IP} hq-srv.${DOMAIN} hq-srv" >> /etc/hosts
+        fi
 
         mkdir -p /etc/pki/ca-trust/source/anchors
         local ca_anchor="/etc/pki/ca-trust/source/anchors/au-team-ca.crt"
 
         if [ -s /mnt/nfs/ca.crt ]; then
-            cp -f /mnt/nfs/ca.crt "$ca_anchor"
+            command cp -f /mnt/nfs/ca.crt "$ca_anchor"
         else
             timeout 10 sshpass -p "$CLI_HQ_SRV_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                 -o ConnectTimeout=5 -p "$CLI_HQ_SRV_PORT" "${CLI_HQ_SRV_USER}@${HQ_SRV_IP}" \
@@ -2809,7 +3006,6 @@ YAML
     }
 
     task_hq_cli_cups_and_users() {
-        # Task 3.6: Connect virtual PDF printer from HQ-SRV as default printer
         fast_apt_install cups-client
         mkdir -p /etc/cups
         echo "ServerName ${HQ_SRV_IP}:631" > /etc/cups/client.conf
@@ -2819,7 +3015,6 @@ YAML
         fi
         command -v lpoptions >/dev/null 2>&1 && timeout 10 lpoptions -d "$CLI_CUPS_PRINTER" </dev/null >/dev/null 2>&1 || true
 
-        # Task 3.1: Ensure AD NSS/PAM cache & home directories work for imported users from users.csv
         if [ -f /etc/nsswitch.conf ]; then
             if systemctl is-active --quiet sssd 2>/dev/null; then
                 command -v sss_cache >/dev/null 2>&1 && sss_cache -E >/dev/null 2>&1 || true
@@ -2832,7 +3027,8 @@ YAML
         return 0
     }
 
-    # Task 3.9 (HQ-CLI side): OS Prerequisites + CyberBackup Agent+StorageNode + irpoadmin + /etc/security/acronisagent.conf + /backup + Гайд.txt
+    # Task 3.9 (HQ-CLI side): OS Prerequisites + CyberBackup Agent (Auto Component Discovery) + /backup + Гайд.txt ONLY for current session user
+    local CLI_CB_WEB_REACHABLE="n"
     run_hq_cli_cyberbackup_stage() {
         echo ""
         echo "=========================================================================="
@@ -2904,21 +3100,67 @@ EOF
         fi
 
         if [ -n "$cb_cli_bin" ] && [ -s "$cb_cli_bin" ]; then
-            echo "[3.9.3] Installing CyberBackup Agent + StorageNode on HQ-CLI..."
+            echo "[3.9.3] Installing CyberBackup Agent on HQ-CLI..."
             fast_apt_install gcc make perl tar gzip policycoreutils || true
+            local cli_installed="n"
             if [[ "${cb_cli_bin,,}" == *.rpm ]]; then
-                rpm -Uvh --nodeps "$cb_cli_bin" || true
+                rpm -Uvh --nodeps "$cb_cli_bin" && cli_installed="y" || true
             else
                 chmod +x "$cb_cli_bin" 2>/dev/null || true
-                if ! "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux --rain="$HQ_SRV_IP" --login="$CLI_BKP_ADMIN" --password="$CLI_BKP_PASS" </dev/null; then
-                    "$cb_cli_bin" --auto --id=StorageNode,AgentForLinux </dev/null || true
+                local comp_info avail_comps resolved_ids
+                comp_info="$(resolve_cyberbackup_components "$cb_cli_bin" "HQ-CLI")"
+                avail_comps="$(sed -n '1p' <<< "$comp_info")"
+                resolved_ids="$(sed -n '2p' <<< "$comp_info")"
+                [ -n "$avail_comps" ] && echo "        Detected installer components: ${avail_comps}"
+
+                if [ -n "$resolved_ids" ]; then
+                    echo "        Running $cb_cli_bin --auto --id=${resolved_ids} --rain=${HQ_SRV_IP} ..."
+                    if "$cb_cli_bin" --auto --id="$resolved_ids" --rain="$HQ_SRV_IP" --login="$CLI_BKP_ADMIN" --password="$CLI_BKP_PASS" </dev/null || \
+                       "$cb_cli_bin" --auto --id="$resolved_ids" </dev/null; then
+                        cli_installed="y"
+                    fi
+                fi
+
+                if [ "$cli_installed" != "y" ]; then
+                    local cand_id
+                    for cand_id in "BackupAndRecoveryAgent" "AgentForLinux" "CyberBackupAgent"; do
+                        [ "$cand_id" = "$resolved_ids" ] && continue
+                        echo "        Retrying with --auto --id=${cand_id} ..."
+                        if "$cb_cli_bin" --auto --id="$cand_id" --rain="$HQ_SRV_IP" --login="$CLI_BKP_ADMIN" --password="$CLI_BKP_PASS" </dev/null || \
+                           "$cb_cli_bin" --auto --id="$cand_id" </dev/null; then
+                            cli_installed="y"
+                            break
+                        fi
+                    done
                 fi
             fi
+
             getent group acronis >/dev/null 2>&1 && usermod -aG acronis "$CLI_BKP_ADMIN" >/dev/null 2>&1 || true
-            timeout 15 systemctl enable --now acronis_asn acronis_mms >/dev/null 2>&1 || true
-            echo "        [OK] CyberBackup Agent + StorageNode installed."
+            local svc_unit
+            while read -r svc_unit; do
+                [ -n "$svc_unit" ] || continue
+                timeout 15 systemctl enable --now "$svc_unit" >/dev/null 2>&1 || true
+                timeout 15 systemctl restart "$svc_unit" >/dev/null 2>&1 || true
+            done < <(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -iE '^(acronis|cyberbackup|cyberprotect)' || true)
+
+            if [ "$cli_installed" = "y" ]; then
+                echo "        [OK] CyberBackup Agent installed on HQ-CLI."
+            else
+                echo "        [WARN] CyberBackup Agent installer returned non-zero exit code."
+            fi
         else
             echo "[3.9.3] [WARN] CyberBackup binary unavailable; ${CLI_BKP_DIR} & ${CLI_BKP_ADMIN} are ready."
+        fi
+
+        # Verify Management Web UI reachability on HQ-SRV:9877
+        if ! getent ahostsv4 "hq-srv.${DOMAIN}" >/dev/null 2>&1; then
+            grep -q "hq-srv.${DOMAIN}" /etc/hosts 2>/dev/null || echo "${HQ_SRV_IP} hq-srv.${DOMAIN} hq-srv" >> /etc/hosts
+        fi
+        if tcp_port_open "$HQ_SRV_IP" "9877"; then
+            CLI_CB_WEB_REACHABLE="y"
+            echo "        [OK] Management Web UI http://hq-srv.${DOMAIN}:9877 (${HQ_SRV_IP}:9877) is reachable!"
+        else
+            echo "        [WARN] http://hq-srv.${DOMAIN}:9877 is not reachable yet — ensure Task 3.9 completed on HQ-SRV."
         fi
 
         echo "[3.9.4] Downloading & placing CyberBackup guide (Гайд.txt) from ${CB_GUIDE_URL}..."
@@ -2945,12 +3187,12 @@ EOF
 ====================================================================
 РУКОВОДСТВО ПО НАСТРОЙКЕ КИБЕР БЭКАП (ЗАДАНИЕ 3.9)
 ====================================================================
-Сервер управления (HQ-SRV): http://${HQ_SRV_IP}:9877
+Сервер управления (HQ-SRV): http://hq-srv.${DOMAIN}:9877 (${HQ_SRV_IP}:9877)
 Узел хранения (HQ-CLI):     ${HQ_CLI_IP} (каталог ${CLI_BKP_DIR})
 Администратор:              ${CLI_BKP_ADMIN} / ${CLI_BKP_PASS}
 
 1. Откройте Яндекс Браузер на HQ-CLI и перейдите по адресу:
-   http://${HQ_SRV_IP}:9877
+   http://hq-srv.${DOMAIN}:9877
 2. Войдите под учетной записью ${CLI_BKP_ADMIN} (пароль: ${CLI_BKP_PASS}).
 3. Создайте подразделение (организацию):
    - Перейдите в раздел «Управление» -> «Подразделения» (или выберите организацию).
@@ -2971,45 +3213,41 @@ EOF
 EOF
         fi
 
-        local gname="Гайд.txt" uh uname xdg_desk
-        mkdir -p /etc/skel/Desktop /root/Desktop
-        cp -f "$tmp_guide" "/root/${gname}"
-        cp -f "$tmp_guide" "/root/Desktop/${gname}"
-        cp -f "$tmp_guide" "/etc/skel/Desktop/${gname}"
-        chmod 644 "/root/${gname}" "/root/Desktop/${gname}" "/etc/skel/Desktop/${gname}"
-        if [ -d "/etc/skel/Рабочий стол" ]; then
-            cp -f "$tmp_guide" "/etc/skel/Рабочий стол/${gname}"
-            chmod 644 "/etc/skel/Рабочий стол/${gname}"
+        # Place Гайд.txt ONLY for the single primary user of the current session (bypassing cp alias via 'command cp -f')
+        local gname="Гайд.txt" primary_user primary_home target_desk=""
+        primary_user="$(detect_current_session_user)"
+        primary_home="$(getent passwd "$primary_user" 2>/dev/null | cut -d: -f6 || true)"
+        [ -n "$primary_home" ] || primary_home="/root"
+
+        if [ "$primary_user" != "root" ] && [ -d "$primary_home" ]; then
+            local p_owner
+            p_owner="$(stat -c '%u:%g' "$primary_home" 2>/dev/null || echo "${primary_user}:${primary_user}")"
+            command cp -f "$tmp_guide" "${primary_home}/${gname}"
+            chmod 644 "${primary_home}/${gname}"
+            chown "$p_owner" "${primary_home}/${gname}" 2>/dev/null || true
+
+            target_desk="$(timeout 5 su - "$primary_user" -c 'xdg-user-dir DESKTOP' </dev/null 2>/dev/null || true)"
+            if [ -z "$target_desk" ] || [[ "$target_desk" != "$primary_home"* ]]; then
+                if [ -d "${primary_home}/Рабочий стол" ]; then
+                    target_desk="${primary_home}/Рабочий стол"
+                else
+                    target_desk="${primary_home}/Desktop"
+                fi
+            fi
+            mkdir -p "$target_desk"
+            command cp -f "$tmp_guide" "${target_desk}/${gname}"
+            chmod 644 "${target_desk}/${gname}"
+            chown -R "$p_owner" "$target_desk" 2>/dev/null || true
+        else
+            target_desk="/root/Desktop"
+            mkdir -p "$target_desk"
+            command cp -f "$tmp_guide" "/root/${gname}"
+            command cp -f "$tmp_guide" "${target_desk}/${gname}"
+            chmod 644 "/root/${gname}" "${target_desk}/${gname}"
         fi
 
-        for uh in /home/*; do
-            [ -d "$uh" ] || continue
-            uname="$(basename "$uh")"
-            cp -f "$tmp_guide" "${uh}/${gname}"
-            chmod 644 "${uh}/${gname}"
-            chown "$(stat -c '%u:%g' "$uh")" "${uh}/${gname}" 2>/dev/null || true
-
-            xdg_desk="$(timeout 5 su - "$uname" -c 'xdg-user-dir DESKTOP' </dev/null 2>/dev/null || true)"
-            if [ -n "$xdg_desk" ] && [[ "$xdg_desk" == "$uh"* ]]; then
-                mkdir -p "$xdg_desk"
-                cp -f "$tmp_guide" "${xdg_desk}/${gname}"
-                chmod 644 "${xdg_desk}/${gname}"
-                chown -R "$(stat -c '%u:%g' "$uh")" "$xdg_desk" 2>/dev/null || true
-            fi
-            if [ -d "${uh}/Рабочий стол" ]; then
-                cp -f "$tmp_guide" "${uh}/Рабочий стол/${gname}"
-                chmod 644 "${uh}/Рабочий стол/${gname}"
-                chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/Рабочий стол" 2>/dev/null || true
-            fi
-            if [ -d "${uh}/Desktop" ] || [ ! -d "${uh}/Рабочий стол" ]; then
-                mkdir -p "${uh}/Desktop"
-                cp -f "$tmp_guide" "${uh}/Desktop/${gname}"
-                chmod 644 "${uh}/Desktop/${gname}"
-                chown -R "$(stat -c '%u:%g' "$uh")" "${uh}/Desktop" 2>/dev/null || true
-            fi
-        done
         rm -f "$tmp_guide"
-        echo "        [OK] Saved ${gname} to home & Desktop directories."
+        echo "        [OK] Saved ${gname} ONLY for current session user '${primary_user}' -> ${target_desk}/${gname}"
         echo "=========================================================================="
         return 0
     }
@@ -3187,7 +3425,11 @@ EOF
             (systemctl is-active --quiet atop.service 2>/dev/null || pgrep -x atop >/dev/null 2>&1) && echo "Task 3.5 atop     : OK (interval=${HQ_ATOP_INTERVAL}s)" || echo "Task 3.5 atop     : FAIL"
             systemctl is-active --quiet cups 2>/dev/null && echo "Task 3.6 CUPS     : OK (${HQ_CUPS_PRINTER} shared)" || echo "Task 3.6 CUPS     : FAIL"
             systemctl is-active --quiet fail2ban 2>/dev/null && echo "Task 3.8 fail2ban : OK (port=${HQ_F2B_SSH_PORT}, maxretry=${HQ_F2B_MAXRETRY}, bantime=${HQ_F2B_BANTIME}s)" || echo "Task 3.8 fail2ban : FAIL"
-            [ -f /etc/au-backup/management.conf ] && echo "Task 3.9 Backup   : OK (org=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN}, /etc/security/acronisagent.conf)" || echo "Task 3.9 Backup   : FAIL"
+            if [ "$HQ_CB_WEB_UP" = "y" ]; then
+                echo "Task 3.9 Backup   : OK (Web UI :9877 UP, org=${HQ_BKP_UNIT}, admin=${HQ_BKP_ADMIN})"
+            else
+                echo "Task 3.9 Backup   : FAIL (Web UI :9877 not listening)"
+            fi
             ;;
         BR-SRV)
             if [ "${IMPORTED_USERS_COUNT:-0}" -gt 0 ]; then
@@ -3200,7 +3442,11 @@ EOF
         HQ-CLI)
             echo "Task 3.4 HTTPS    : Verified without browser/TLS warnings"
             echo "Task 3.6 Printer  : Default printer -> ${CLI_CUPS_PRINTER} (${HQ_SRV_IP})"
-            [ -d "$CLI_BKP_DIR" ] && echo "Task 3.9 Storage  : ${CLI_BKP_DIR} ready + Гайд.txt saved" || echo "Task 3.9 Storage  : FAIL"
+            if [ "$CLI_CB_WEB_REACHABLE" = "y" ]; then
+                echo "Task 3.9 Storage  : OK (${CLI_BKP_DIR} ready + http://hq-srv.${DOMAIN}:9877 reachable)"
+            else
+                echo "Task 3.9 Storage  : WARN (${CLI_BKP_DIR} ready, but http://hq-srv.${DOMAIN}:9877 unreachable)"
+            fi
             ;;
     esac
     echo "----------------------------------"
